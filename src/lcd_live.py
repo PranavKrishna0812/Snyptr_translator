@@ -10,7 +10,7 @@ NLLB_TOKENIZER    = "models/nllb-ct2"
 
 SR = 16000
 BLOCK = 1600            # 100 ms per block
-COLS, ROWS = 20, 4
+COLS, ROWS = 16, 2
 
 def load_asr():
     import sherpa_onnx

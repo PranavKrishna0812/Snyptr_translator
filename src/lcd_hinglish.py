@@ -9,7 +9,7 @@ NLLB_DIR          = "models/nllb-ct2"
 NLLB_TOKENIZER    = "models/nllb-ct2"
 
 SR, BLOCK = 16000, 1600
-COLS, ROWS = 20, 4
+COLS, ROWS = 16, 2
 IGNORED = object()
 
 # ---------- Army lexicon (Hindi phrase -> fixed Roman term). Longest match first. ----------

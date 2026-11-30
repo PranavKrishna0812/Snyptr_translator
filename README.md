@@ -1,63 +1,112 @@
-# Real-time Speech Translator
+# Snyptr Translator — Real-time Speech Translator (ESP32-S3 Wi-Fi UDP / USB / PC Mic)
 
-Python scripts for capturing speech from a Mac microphone or an ESP32 and
-transcribing it with SenseVoice. The translation scripts use NLLB and can
-display results in a terminal or send them to an LCD over the ESP32 connection.
-Hindi output can optionally be transliterated to Hinglish.
+Offline, low-latency real-time speech transcription (**SenseVoice `int8`**) and machine translation (**Meta NLLB-200-distilled-600M `int8`** via CTranslate2), built to translate **spoken Chinese (or English) → Hinglish (Romanized Hindi) or English** and stream the result continuously line-by-line onto a **16×2 character LCD (`1602A`)** connected to an **ESP32-S3** over **Wi-Fi UDP** (or USB Serial).
 
-## Requirements
+---
 
-Install the packages used by the scripts:
+## 1. Python Setup
 
-```bash
-python -m pip install numpy sounddevice pyserial sherpa-onnx ctranslate2 transformers
+Install dependencies from the repository root:
+
+```powershell
+python -m pip install numpy sounddevice pyserial sherpa-onnx ctranslate2 transformers sentencepiece
 ```
 
-For microphone access, make sure your operating system allows Python to use the
-microphone. `pyserial` is only needed for an ESP32 USB serial connection.
+*(Note: `torch` is only required once when running `ct2-transformers-converter` to build the CTranslate2 model.)*
 
-## Model files
+---
 
-Model files are not included in this repository. The downloaded models and
-Hugging Face cache are large, so `/models/` is excluded from Git. Place
-compatible model files at these paths before running the transcription and
-translation scripts:
+## 2. Download & Prepare Model Files
 
-- `models/sensevoice/model.int8.onnx`
-- `models/sensevoice/tokens.txt`
-- `models/nllb-ct2/` — a CTranslate2 NLLB model and its tokenizer files
+`/models/` is excluded from Git due to file size (~850 MB total). Run from the repository root:
 
-The NLLB model used by the original local setup is
-[`facebook/nllb-200-distilled-600M`](https://huggingface.co/facebook/nllb-200-distilled-600M).
-Check the model cards and licenses for any model files you download.
-
-## Running
-
-Run commands from the repository root so the scripts can find `models/`.
-
-Test audio input and save a recording:
-
-```bash
-python src/esp32_mic.py --seconds 5
+### SenseVoice `int8` ASR (`models/sensevoice/`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\sensevoice | Out-Null
+curl.exe -L -o sensevoice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+tar.exe -xjf sensevoice.tar.bz2
+Move-Item -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\model.int8.onnx models\sensevoice\
+Move-Item -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\tokens.txt models\sensevoice\
+Remove-Item -Recurse -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17, sensevoice.tar.bz2
 ```
 
-Use an ESP32 over USB serial or Wi-Fi by supplying `--port` or `--wifi`:
-
-```bash
-python src/esp32_mic.py --port /dev/tty.usbserial-XXXX
-python src/esp32_mic.py --wifi 192.168.4.1
+### NLLB-200-distilled-600M `int8` + Tokenizer (`models/nllb-ct2/`)
+```powershell
+ct2-transformers-converter --model facebook/nllb-200-distilled-600M --quantization int8 --output_dir models/nllb-ct2 --force
+python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('facebook/nllb-200-distilled-600M').save_pretrained('models/nllb-ct2')"
 ```
 
-The live transcription and translation scripts are `src/lcd_live.py` and
-`src/lcd_hinglish.py`. Run either with `--help` to see its options. These
-scripts require the model files listed above.
+---
 
-## Included files
+## 3. ESP32-S3 Hardware & Firmware (`Wi-Fi UDP`)
 
-- `src/esp32_mic.py` — audio input from Mac, ESP32 USB serial, or ESP32 UDP
-- `src/lcd_live.py` and `src/lcd_hinglish.py` — live transcription and
-  translation
-- `src/hinglish_tr.py` — Hindi-to-Hinglish transliteration
-- `src/farfield_test.py` — microphone distance test
-- `src/lcd_main.py` and `src/lcd_test.py` — standalone translation/LCD scripts
-- `test_mic.wav` — sample recording
+Flash [`firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino`](firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino) using Arduino IDE:
+- Install **esp32 by Espressif Systems** (compatible with both v2.x and v3.x) and select **ESP32S3 Dev Module** (`Flash Size: 8MB`, `PSRAM: Enabled`).
+- Zero external libraries required (includes a built-in PCF8574T HD44780 I2C LCD driver with automatic I2C address scan & hot-plug recovery, plus a hardware I2S DC-blocking filter).
+
+### Wiring (INMP441 / ICS-43434 + 16×2 I2C LCD)
+
+| Peripheral | Pin | ESP32-S3 Pin | Notes |
+| :--- | :--- | :--- | :--- |
+| **INMP441 Mic** | `VDD` / `GND` | `3V3` / `GND` | 3.3V only (do not connect to 5V) |
+| **INMP441 Mic** | `L/R` | `GND` | Selects Left mono channel |
+| **INMP441 Mic** | `SCK` (BCLK) | `GPIO 4` | I2S Bit Clock |
+| **INMP441 Mic** | `WS` (LRCLK) | `GPIO 5` | I2S Word Select |
+| **INMP441 Mic** | `SD` (DOUT) | `GPIO 6` | I2S Data In |
+| **16×2 I2C LCD** | `VCC` / `GND` | `5V` / `GND` | Auto-scans `0x27` / `0x3F` |
+| **16×2 I2C LCD** | `SDA` / `SCL` | `GPIO 8` / `GPIO 9` | I2C bus |
+
+By default (`WIFI_AP_MODE = 1`), the ESP32-S3 creates Wi-Fi network **`Translator-Pod`** (password: `12345678`) at **`192.168.4.1`** on UDP port **`5005`** with Wi-Fi modem sleep disabled (`2–6 ms` latency).
+
+---
+
+## 4. Running the System
+
+Always run commands from the **repository root**:
+
+### Connect to ESP32-S3 over Wi-Fi UDP
+1. Connect your laptop Wi-Fi to **`Translator-Pod`** (`12345678`).
+2. *(Optional)* Verify the 16×2 LCD link over UDP:
+   ```powershell
+   python src/esp32_mic.py --wifi 192.168.4.1 --lcd-test "16X2 LCD READY!|WIFI UDP LINK OK"
+   ```
+3. *(Optional)* Verify 5s mic streaming from the ESP32-S3 into `test_mic.wav`:
+   ```powershell
+   python src/esp32_mic.py --wifi 192.168.4.1 --seconds 5
+   ```
+4. **Launch continuous real-time speech translation (advances line-by-line on each sentence pause):**
+   ```powershell
+   # Chinese speech -> Hinglish on LCD:
+   python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish
+
+   # Both English & Chinese speech -> Hinglish on LCD:
+   python src/lcd_main.py --wifi 192.168.4.1 --src auto --out hinglish
+
+   # Continuous English speech -> English text on LCD:
+   python src/lcd_test.py --wifi 192.168.4.1 --src en --out en
+   ```
+   *(Add `--silence 0.5` for faster end-of-sentence cutoff.)*
+
+### Test Wi-Fi UDP Locally Without Hardware
+Run the simulated ESP32-S3 UDP pod in Terminal 1 and `lcd_main.py` in Terminal 2:
+```powershell
+# Terminal 1:
+python src/udp_pod_sim.py --bind 127.0.0.1 --port 5005
+
+# Terminal 2:
+python src/lcd_main.py --wifi 127.0.0.1 --src auto --out hinglish
+```
+
+---
+
+## Included Files
+
+- `src/lcd_main.py` — Primary continuous live translator (ESP32 Wi-Fi UDP, ESP32 USB Serial, or Laptop Mic → 16×2 LCD + terminal)
+- `src/lcd_test.py` — Continuous speech-to-LCD test CLI (defaults to `--src auto --out en`)
+- `src/esp32_mic.py` — Audio/LCD driver (`WifiMic`, `SerialMic`, `MacMic`) + mic & LCD test CLI
+- `src/hinglish_tr.py` — Hindi Devanagari → uppercase ASCII Hinglish transliterator + custom military/border lexicon
+- `src/lcd_hinglish.py` — Standalone PC-mic Chinese → Hinglish/English translator & shared ASR/MT loader
+- `src/lcd_live.py` — Live Chinese/English speech-to-text & English translator (PC mic)
+- `src/farfield_test.py` — Far-field microphone distance benchmark (`0.5m`–`3m`)
+- `src/udp_pod_sim.py` — Local ESP32-S3 UDP pod simulator for hardware-free testing
+- `firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino` — Dual-core ESP32-S3 firmware (INMP441 I2S + 16×2 I2C LCD + Wi-Fi UDP)
