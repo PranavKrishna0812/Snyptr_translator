@@ -2,6 +2,7 @@ import argparse, textwrap, queue, time
 from collections import deque
 import numpy as np
 import sounddevice as sd
+from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
 
 SENSEVOICE_MODEL  = "models/sensevoice/model.int8.onnx"
 SENSEVOICE_TOKENS = "models/sensevoice/tokens.txt"
@@ -61,10 +62,16 @@ if __name__ == "__main__":
     ap.add_argument("--src", default="zh", choices=["zh", "en"])
     ap.add_argument("--silence", type=float, default=0.7, help="pause (s) that ends a sentence")
     ap.add_argument("--thresh", type=float, default=0.0, help="manual loudness threshold")
+    ap.add_argument("--no-denoise", action="store_true",
+                    help="Disable real-time speech noise cancellation")
+    ap.add_argument("--denoise-model", default=DEFAULT_DENOISER_MODEL,
+                    help="Path to sherpa-onnx speech denoiser ONNX model")
     a = ap.parse_args()
 
     print("Loading models...")
     rec = load_asr()
+    denoiser = load_stream_denoiser(a.denoise_model, enabled=not a.no_denoise)
+    nr_tag = f"NR:{denoiser.name}" if denoiser else "NR:OFF"
     mt = load_mt() if a.src == "zh" else None
 
     def run(blocks):
@@ -86,16 +93,26 @@ if __name__ == "__main__":
     utt, in_utt, silence, since = [], False, 0, 0
     silence_blocks = int(a.silence * 10)
 
+    def clean_block(raw_blk):
+        return denoiser.process(raw_blk, SR) if denoiser is not None else raw_blk
+
     with sd.InputStream(samplerate=SR, channels=1, dtype="float32",
                         blocksize=BLOCK, callback=cb):
         print("Calibrating room noise - stay quiet for 1 second...")
-        noise = [rms(q.get()) for _ in range(10)]
-        thresh = a.thresh or max(0.008, float(np.median(noise)) * 3)
-        render(history, partial, f"LISTENING (threshold {thresh:.4f})")
+        noise = []
+        while len(noise) < 10:
+            c = clean_block(q.get())
+            if len(c) > 0:
+                noise.append(rms(c))
+        min_thresh = 0.004 if denoiser else 0.008
+        thresh = a.thresh or max(min_thresh, float(np.median(noise)) * 3)
+        render(history, partial, f"LISTENING | {nr_tag} (threshold {thresh:.4f})")
 
         try:
             while True:
-                blk = q.get()
+                blk = clean_block(q.get())
+                if len(blk) == 0:
+                    continue
                 loud = rms(blk) > thresh
                 if not in_utt:
                     if loud:
@@ -114,10 +131,10 @@ if __name__ == "__main__":
                         history.append(text)
                     partial, in_utt, utt = "", False, []
                     preroll.clear()
-                    render(history, partial, "LISTENING")
+                    render(history, partial, f"LISTENING | {nr_tag}")
                 elif since >= 6:                                    # live update
                     since = 0
                     partial = run(utt)
-                    render(history, partial, "SPEAKING...")
+                    render(history, partial, f"SPEAKING... | {nr_tag}")
         except KeyboardInterrupt:
             print("\nStopped.")

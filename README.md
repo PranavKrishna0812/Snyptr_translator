@@ -9,10 +9,10 @@ Offline, low-latency real-time speech transcription (**SenseVoice `int8`**) and 
 Install dependencies from the repository root:
 
 ```powershell
-python -m pip install numpy sounddevice pyserial sherpa-onnx ctranslate2 transformers sentencepiece
+python -m pip install numpy sounddevice pyserial sherpa-onnx onnxruntime-directml ctranslate2 transformers sentencepiece
 ```
 
-*(Note: `torch` is only required once when running `ct2-transformers-converter` to build the CTranslate2 model.)*
+*(Note: `onnxruntime-directml` enables GPU-accelerated 2-speaker speech separation on Windows GPUs. `torch` is only required once when running `ct2-transformers-converter` to build the CTranslate2 model.)*
 
 ---
 
@@ -34,6 +34,24 @@ Remove-Item -Recurse -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07
 ```powershell
 ct2-transformers-converter --model facebook/nllb-200-distilled-600M --quantization int8 --output_dir models/nllb-ct2 --force
 python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('facebook/nllb-200-distilled-600M').save_pretrained('models/nllb-ct2')"
+```
+
+### Speech Noise Cancellation (`models/denoiser/dpdfnet4.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\denoiser | Out-Null
+curl.exe -L -o models\denoiser\dpdfnet4.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet4.onnx
+```
+
+### Neural Voice Activity Detection (`models/vad/silero_vad.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\vad | Out-Null
+curl.exe -L -o models\vad\silero_vad.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+```
+
+### GPU 2-Speaker Speech Separation (`models/separator/mossformer2_ss_16k.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\separator | Out-Null
+curl.exe -L -o models\separator\mossformer2_ss_16k.onnx https://huggingface.co/LaToucheCarre/LaToucheCarre-Reunions-Separation-MossFormer2-SS-16K-FP32-ONNX/resolve/main/latouchecarre-mossformer2-ss-16k-fp32.onnx
 ```
 
 ---
@@ -85,7 +103,7 @@ Always run commands from the **repository root**:
    # Continuous English speech -> English text on LCD:
    python src/lcd_test.py --wifi 192.168.4.1 --src en --out en
    ```
-   *(Add `--silence 0.5` for faster end-of-sentence cutoff.)*
+   *(Add `--silence 0.5` for faster end-of-sentence cutoff. Real-time **DPDFNet** noise cancellation, **Silero VAD** (`--vad silero|rms`, `--max-utt 4.0`), and **MossFormer2** 2-speaker GPU separation (`--sep-mode auto|always|off`, `--no-separate`, `--sep-device auto|dml|cpu`) are enabled by default. Run `python src/system_diagnostic.py` to benchmark all stages.)*
 
 ### Test Wi-Fi UDP Locally Without Hardware
 Run the simulated ESP32-S3 UDP pod in Terminal 1 and `lcd_main.py` in Terminal 2:
@@ -103,6 +121,10 @@ python src/lcd_main.py --wifi 127.0.0.1 --src auto --out hinglish
 
 - `src/lcd_main.py` — Primary continuous live translator (ESP32 Wi-Fi UDP, ESP32 USB Serial, or Laptop Mic → 16×2 LCD + terminal)
 - `src/lcd_test.py` — Continuous speech-to-LCD test CLI (defaults to `--src auto --out en`)
+- `src/denoiser.py` — Real-time streaming & offline 16 kHz speech noise cancellation wrapper (`sherpa-onnx` DPDFNet / GTCRN) + WAV benchmark CLI
+- `src/vad.py` — Neural Silero VAD wrapper (`sherpa-onnx` `VoiceActivityDetector`)
+- `src/separator.py` — GPU/DirectML 2-speaker speech separation (`MossFormer2_SS_16K` ONNX) + WAV benchmark CLI
+- `src/system_diagnostic.py` — Full end-to-end hardware, model, latency, and pipeline diagnostic suite
 - `src/esp32_mic.py` — Audio/LCD driver (`WifiMic`, `SerialMic`, `MacMic`) + mic & LCD test CLI
 - `src/hinglish_tr.py` — Hindi Devanagari → uppercase ASCII Hinglish transliterator + custom military/border lexicon
 - `src/lcd_hinglish.py` — Standalone PC-mic Chinese → Hinglish/English translator & shared ASR/MT loader

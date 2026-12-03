@@ -5,7 +5,10 @@ result on the next line of the 16x2 LCD and immediately continues listening for 
 """
 import argparse
 from esp32_mic import WIFI_PORT
+from beamformer import VALID_MIC_MODES
 from lcd_main import run_continuous
+from denoiser import DEFAULT_DENOISER_MODEL
+from separator import DEFAULT_SEP_MODEL
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -19,6 +22,30 @@ if __name__ == "__main__":
     ap.add_argument("--silence", type=float, default=0.65,
                     help="Pause (seconds) that ends a sentence and prints to next line")
     ap.add_argument("--thresh", type=float, default=0.0)
+    ap.add_argument("--no-denoise", action="store_true",
+                    help="Disable real-time speech noise cancellation")
+    ap.add_argument("--denoise-model", default=DEFAULT_DENOISER_MODEL,
+                    help="Path to sherpa-onnx speech denoiser ONNX model (DPDFNet or GTCRN)")
+    ap.add_argument("--vad", default="silero", choices=["silero", "rms"],
+                    help="Voice activity detector: 'silero' (neural, default) or 'rms'")
+    ap.add_argument("--vad-thresh", type=float, default=0.32,
+                    help="Silero VAD speech probability threshold (default: 0.32)")
+    ap.add_argument("--no-agc", action="store_true",
+                    help="Disable automatic gain control boost before VAD/denoiser")
+    ap.add_argument("--max-utt", type=float, default=4.0,
+                    help="Max utterance length in seconds before chunking (default: 4.0)")
+    ap.add_argument("--no-separate", action="store_true",
+                    help="Disable 2-speaker speech separation (alias for --sep-mode off)")
+    ap.add_argument("--sep-mode", default="auto", choices=["auto", "always", "off"],
+                    help="2-speaker separation mode: 'auto' (skip when audio is already clean solo speech), 'always', or 'off'")
+    ap.add_argument("--sep-model", default=DEFAULT_SEP_MODEL,
+                    help="Path to MossFormer2 2-speaker separation ONNX model")
+    ap.add_argument("--sep-device", default="auto", choices=["auto", "dml", "cpu"],
+                    help="Execution provider for speech separation (default: auto)")
+    ap.add_argument("--mic-mode", default="sum", choices=VALID_MIC_MODES,
+                    help="Dual-mic combining mode over Wi-Fi UDP: sum, cardioid, nlms, left, right (default: sum)")
+    ap.add_argument("--mic-spacing", type=float, default=4.0,
+                    help="Physical spacing in cm between front/rear mics for cardioid (default: 4.0)")
     a = ap.parse_args()
 
     run_continuous(
@@ -29,4 +56,15 @@ if __name__ == "__main__":
         out_mode=a.out,
         silence_sec=a.silence,
         manual_thresh=a.thresh,
+        denoise=not a.no_denoise,
+        denoise_model=a.denoise_model,
+        vad_mode=a.vad,
+        vad_thresh=a.vad_thresh,
+        max_utt_sec=a.max_utt,
+        sep_mode="off" if a.no_separate else a.sep_mode,
+        sep_model=a.sep_model,
+        sep_device=a.sep_device,
+        mic_mode=a.mic_mode,
+        mic_spacing_cm=a.mic_spacing,
+        agc=not a.no_agc,
     )
