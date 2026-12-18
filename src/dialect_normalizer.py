@@ -38,7 +38,7 @@ DIALECT_DICTIONARY = {
     "么搞头": {"std": "没希望", "meaning_hi": "koi fayda nahi", "dialect": "Northwestern Mandarin"},
     # Border Tactical / Field Terms
     "哨所": {"std": "哨所", "meaning_hi": "chowki", "dialect": "Border Tactical Term"},
-    "哨卡": {"std": "哨卡", "meaning_hi": "checkpost", "dialect": "Border Tactical Term"},
+    "哨卡": {"std": "检查站", "meaning_hi": "checkpost", "dialect": "Border Tactical Term"},
     "哨楼": {"std": "哨楼", "meaning_hi": "watchtower", "dialect": "Border Tactical Term"},
     "巡逻": {"std": "巡逻", "meaning_hi": "gasht", "dialect": "Border Tactical Term"},
     "巡边": {"std": "巡逻边界", "meaning_hi": "border patrol", "dialect": "Border Tactical Term"},
@@ -56,7 +56,10 @@ DIALECT_DICTIONARY = {
     "直升机": {"std": "直升机", "meaning_hi": "helicopter", "dialect": "Border Tactical Term"},
     "印军": {"std": "印度军队", "meaning_hi": "Indian army", "dialect": "Border Tactical Term"},
     "印度兵": {"std": "印度士兵", "meaning_hi": "Indian fauji", "dialect": "Border Tactical Term"},
-    "对面": {"std": "对面", "meaning_hi": "saamne wale", "dialect": "Border Tactical Term"},
+    "对面": {"std": "对方", "meaning_hi": "saamne wale", "dialect": "Border Tactical Term"},
+    "有没有动静": {"std": "有没有人活动", "meaning_hi": "kya koi harkat hai", "dialect": "Border Tactical Term"},
+    "警惕": {"std": "小心", "meaning_hi": "satark", "dialect": "NLLB Vocab Fix"},
+    "扎好": {"std": "绑好", "meaning_hi": "baandh do", "dialect": "Dialect Vocab Fix"},
     "警戒": {"std": "警戒戒备", "meaning_hi": "high alert", "dialect": "Border Tactical Term"},
     "扎营": {"std": "建立营地", "meaning_hi": "camp lagana", "dialect": "Border Tactical Term"},
     "点名": {"std": "点名集合", "meaning_hi": "roll call", "dialect": "Border Tactical Term"},
@@ -86,6 +89,8 @@ _TACTICAL_SUBS = [
     ),
     (re.compile(r"\bsamay par niyantran rekhaa?\b", re.IGNORECASE), "LAC"),
     (re.compile(r"\bsamay niyanstran rekhaa?\b", re.IGNORECASE), "LAC"),
+    (re.compile(r"\bpin kaard\b|\bjaanch steshan\b|\bjaanch chowki\b|\bchekpost\b", re.IGNORECASE), "checkpost"),
+    (re.compile(r"\bvochtavar\b", re.IGNORECASE), "watchtower"),
 ]
 
 

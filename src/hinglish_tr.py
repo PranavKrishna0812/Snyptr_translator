@@ -63,7 +63,8 @@ LEXICON = {
     "चाहिए": "chahiye", "पता": "pata", "समझ": "samajh", "मदद": "madad",
     "दोस्त": "dost", "घर": "ghar", "पानी": "paani", "खाना": "khaana",
     # Tactical / field vocabulary (Repo 1)
-    "तैयार": "taiyaar", "चौकी": "chowki", "गश्त": "gasht",
+    "तैयार": "taiyaar", "चौकी": "chowki", "चेकपोस्ट": "checkpost", "चैकपोस्ट": "checkpost",
+    "गश्त": "gasht",
     "सैनिक": "sainik", "सीमा": "seema", "आगे": "aage", "पीछे": "peeche",
     "रुको": "ruko", "जाओ": "jao", "आओ": "aao", "सुनो": "suno", "देखो": "dekho",
 }
