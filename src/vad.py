@@ -98,3 +98,67 @@ def load_silero_vad(
         min_speech_duration=min_speech_duration,
         max_speech_duration=max_speech_duration,
     )
+
+
+class SileroFrameVAD:
+    """Low-latency 512-sample frame-level Silero VAD (v4 & v5 ONNX) for zero-gap rollover."""
+
+    CHUNK_SIZE = 512
+
+    def __init__(self, model_path: str = DEFAULT_VAD_MODEL):
+        import onnxruntime as ort
+
+        path = Path(model_path)
+        if not path.is_file():
+            raise FileNotFoundError(_missing_vad_message(model_path))
+
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        opts.intra_op_num_threads = 1
+        self._sess = ort.InferenceSession(
+            str(path), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        in_names = {inp.name for inp in self._sess.get_inputs()}
+        self._is_v4 = "x" in in_names
+        self.reset()
+
+    def reset(self) -> None:
+        if self._is_v4:
+            self._h = np.zeros((2, 1, 64), dtype=np.float32)
+            self._c = np.zeros((2, 1, 64), dtype=np.float32)
+        else:
+            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            self._context = np.zeros(64, dtype=np.float32)
+
+    def predict(self, frame512: np.ndarray) -> float:
+        arr = np.ascontiguousarray(frame512, dtype=np.float32).reshape(-1)
+        if len(arr) < self.CHUNK_SIZE:
+            arr = np.pad(arr, (0, self.CHUNK_SIZE - len(arr)), mode="constant")
+        elif len(arr) > self.CHUNK_SIZE:
+            arr = arr[: self.CHUNK_SIZE]
+
+        if self._is_v4:
+            out, self._h, self._c = self._sess.run(
+                None, {"x": arr[None, :], "h": self._h, "c": self._c}
+            )
+            return float(np.asarray(out).reshape(-1)[0])
+
+        buf = np.concatenate([self._context, arr])[None, :]
+        sr = np.array(16000, dtype=np.int64)
+        out, state_n = self._sess.run(
+            None, {"input": buf, "state": self._state, "sr": sr}
+        )
+        self._state = state_n
+        self._context = arr[-64:].copy()
+        return float(np.asarray(out).reshape(-1)[0])
+
+
+def load_frame_vad(model_path: str = DEFAULT_VAD_MODEL, enabled: bool = True):
+    """Load SileroFrameVAD, or warn and return None if disabled or missing."""
+    if not enabled:
+        return None
+    if not Path(model_path).is_file():
+        print(f"[!] {_missing_vad_message(model_path)}")
+        print("[!] Falling back to adaptive RMS VAD.")
+        return None
+    return SileroFrameVAD(model_path=model_path)

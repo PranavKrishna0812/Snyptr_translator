@@ -103,11 +103,11 @@ def hinglish(hindi):
     return " ".join(words).upper()
 
 # ---------- Models ----------
-def load_asr():
+def load_asr(num_threads=4):
     import sherpa_onnx
     return sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=SENSEVOICE_MODEL, tokens=SENSEVOICE_TOKENS,
-        num_threads=4, use_itn=True, language="auto")
+        num_threads=num_threads, use_itn=True, language="auto")
 
 def asr(rec, audio):
     s = rec.create_stream()

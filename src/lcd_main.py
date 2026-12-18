@@ -1,4 +1,4 @@
-import argparse, queue, re, textwrap, threading, time
+import argparse, os, queue, re, textwrap, threading, time
 from collections import deque
 import numpy as np
 
@@ -8,11 +8,37 @@ from hinglish_tr import hinglish
 from dialect_normalizer import DialectNormalizer
 from gates import passes_acoustic_gate, check_zh_gate, is_valid_chinese, normalize_tag
 from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
-from vad import DEFAULT_VAD_MODEL, load_silero_vad
+from vad import DEFAULT_VAD_MODEL, load_frame_vad
 from separator import DEFAULT_SEP_MODEL, load_separator
 from lid import DEFAULT_LID_DIR, load_lid
 
 BPS = SR / SAMPLES          # 31.25 blocks per second (32 ms per block)
+
+
+def put_bounded_drop_oldest(q_obj: queue.Queue, item) -> bool:
+    """Enqueue item into a bounded queue, dropping the oldest item if full."""
+    dropped = False
+    while True:
+        try:
+            q_obj.put_nowait(item)
+            return dropped
+        except queue.Full:
+            try:
+                q_obj.get_nowait()
+                dropped = True
+            except queue.Empty:
+                pass
+
+
+def strip_rollover_overlap(prev_zh: str, new_zh: str, max_overlap: int = 3) -> str:
+    """Remove 1-3 duplicated Chinese chars across a rollover overlap boundary."""
+    if not prev_zh or not new_zh:
+        return new_zh
+    limit = min(max_overlap, len(prev_zh), len(new_zh) - 1)
+    for k in range(limit, 0, -1):
+        if prev_zh.endswith(new_zh[:k]):
+            return new_zh[k:]
+    return new_zh
 
 
 class LineByLineLCD:
@@ -43,8 +69,9 @@ class LineByLineLCD:
                     r0, r1 = self.rows[1], line
             self._emit(r0, r1, status=status, info=info)
             if not self.line_q.empty():
-                # Step smoothly through multi-line sentences; speed up slightly if next sentence queued
-                time.sleep(0.6 if self.line_q.qsize() > 2 else 1.2)
+                # Step smoothly through multi-line sentences; speed up if queue grows
+                qs = self.line_q.qsize()
+                time.sleep(0.35 if qs > 4 else (0.6 if qs > 2 else 1.0))
 
     def _emit(self, r0, r1, status=None, info=None):
         with self.lock:
@@ -172,29 +199,28 @@ class StreamingAGC:
 
 
 def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_mode="hinglish",
-                   silence_sec=0.65, manual_thresh=0.0,
+                   silence_sec=0.35, manual_thresh=0.0,
                    denoise=True, denoise_model=DEFAULT_DENOISER_MODEL,
-                   vad_mode="silero", vad_thresh=0.32, max_utt_sec=4.0, vad_model=DEFAULT_VAD_MODEL,
+                   vad_mode="silero", vad_thresh=0.32, max_utt_sec=2.6, vad_model=DEFAULT_VAD_MODEL,
                    sep_mode="auto", sep_model=DEFAULT_SEP_MODEL, sep_device="auto",
                    agc=True, use_lid=True, lid_dir=DEFAULT_LID_DIR,
-                   beam_size=1, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0):
+                   beam_size=1, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0,
+                   overlap_sec=0.128, asr_threads=0, mt_threads=0):
     print("Loading models...")
-    rec = load_asr()
+    cores = os.cpu_count() or 4
+    eff_asr_threads = asr_threads if asr_threads > 0 else (2 if cores <= 6 else 4)
+    eff_mt_threads = mt_threads if mt_threads > 0 else (2 if cores <= 6 else 4)
+
+    rec = load_asr(num_threads=eff_asr_threads)
     normalizer = DialectNormalizer()
     denoiser = load_stream_denoiser(denoise_model, enabled=denoise)
-    vad = load_silero_vad(
-        vad_model,
-        enabled=(vad_mode == "silero"),
-        threshold=vad_thresh,
-        min_silence_duration=silence_sec,
-        max_speech_duration=max_utt_sec,
-    )
+    frame_vad = load_frame_vad(vad_model, enabled=(vad_mode == "silero"))
     separator = load_separator(sep_model, enabled=(sep_mode != "off"), device=sep_device)
     lid = load_lid(lid_dir, enabled=(use_lid and src_mode == "zh"))
     agc_ctrl = StreamingAGC() if agc else None
     agc_tag = "AGC:ON" if agc_ctrl is not None else "AGC:OFF"
     nr_tag = f"NR:{denoiser.name}" if denoiser else "NR:OFF"
-    vad_tag = "VAD:silero" if vad else "VAD:rms"
+    vad_tag = "VAD:silero" if frame_vad else "VAD:rms"
     if separator is None:
         sep_tag = "SEP:OFF"
     elif sep_mode == "auto":
@@ -204,19 +230,24 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     lid_tag = " | LID:whisper" if lid is not None else ""
     pipe_tag = f"{agc_tag} | {nr_tag} | {vad_tag} | {sep_tag}{lid_tag}"
     need_mt = not (src_mode == "en" and out_mode == "en")
-    mt = load_mt() if need_mt else None
+    mt = load_mt(intra_threads=eff_mt_threads) if need_mt else None
+    if mt is not None:
+        tgt_warm = "hin_Deva" if out_mode == "hinglish" else "eng_Latn"
+        translate_from(mt, "你好。", "zho_Hans", tgt_warm, beam_size=beam_size)
 
     mic = open_mic(port=port, wifi=wifi, udp_port=udp_port)
     mic.reset_input_buffer()
     link_label = f"UDP {wifi}:{udp_port}" if wifi else (f"Serial {port}" if port else "Laptop Mic")
 
-    q = queue.Queue()
+    pcm_q = queue.Queue(maxsize=128)
+    seg_q = queue.Queue(maxsize=8)
+    asr_q = queue.Queue(maxsize=6)
 
     def reader():
         while True:
             b = mic.read_block()
             if b is not None:
-                q.put(b - np.mean(b))
+                put_bounded_drop_oldest(pcm_q, b - np.mean(b))
 
     threading.Thread(target=reader, daemon=True).start()
 
@@ -225,14 +256,14 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         warned = False
         while True:
             try:
-                first_blk = q.get(timeout=3.5)
+                first_blk = pcm_q.get(timeout=3.5)
                 break
             except queue.Empty:
                 if not warned and wifi:
                     print(
                         f"\n[!] No UDP packets yet from {wifi}:{udp_port}.\n"
-                        "    Make sure Windows Wi-Fi is connected to 'Translator-Pod' (password: 12345678)\n"
-                        "    and did not auto-switch back to your internet Wi-Fi! Still waiting..."
+                        "    Make sure Wi-Fi is connected to 'Translator-Pod' (password: 12345678)\n"
+                        "    and did not auto-switch back to internet Wi-Fi! Still waiting..."
                     )
                     warned = True
     else:
@@ -253,11 +284,11 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     noise_ema = 0.0
     min_thresh = 0.004 if denoiser else 0.008
 
-    if vad is not None:
+    if frame_vad is not None:
         if first_blk is not None:
             clean_block(gain_block(first_blk))
         for _ in range(5):
-            clean_block(gain_block(q.get()))
+            clean_block(gain_block(pcm_q.get()))
         lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({pipe_tag})")
     else:
         print("Calibrating room noise - stay quiet for 1 second...")
@@ -267,7 +298,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             if len(c) > 0:
                 cal.append(rms(c))
         while len(cal) < int(BPS):
-            c = clean_block(gain_block(q.get()))
+            c = clean_block(gain_block(pcm_q.get()))
             if len(c) > 0:
                 cal.append(rms(c))
         noise_ema = float(np.percentile(cal, 50))
@@ -275,28 +306,36 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         thresh = manual_thresh or min(max(min_thresh, noise_ema * 3.0), 0.06)
         lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({pipe_tag} | thresh {thresh:.4f})")
 
-    preroll = deque(maxlen=int(0.35 * BPS))
-    raw_preroll = deque(maxlen=int(0.35 * BPS))
-    raw_ring = deque(maxlen=int(12 * BPS))
-    sil_blocks = max(8, int(silence_sec * BPS))
-    min_speech_blocks = max(5, int(0.22 * BPS))
-    max_blocks = int(max_utt_sec * BPS)
+    pre_roll_frames = 6                                      # ~192 ms
+    overlap_frames = max(1, int(round(overlap_sec * BPS)))   # ~128 ms rollover overlap
+    sil_frames = max(4, int(round(silence_sec * BPS)))       # ~352 ms default pause
+    max_frames = max(16, int(round(max_utt_sec * BPS)))      # ~2.6 s continuous rollover
+    min_frames = 8                                           # ~256 ms minimum speech segment
+    onset_thresh = max(vad_thresh, 0.42)
+    sustain_thresh = max(vad_thresh - 0.05, 0.30)
+    onset_debounce = 2
+    min_density = 0.25
 
-    utt = []
-    raw_utt = []
-    in_utt = False
-    silence = 0
-    utt_peak = 0.0
+    stats_lock = threading.Lock()
     ignored = 0
     count = 0
+    dropped_segs = 0
     info = ""
 
     def listening_status():
-        t_part = "" if vad is not None else f" | thresh: {thresh:.4f}"
-        return f"LISTENING [{link_label}] | {pipe_tag} | sentences: {count}{t_part} | lost: {mic.bad}"
+        with stats_lock:
+            c, d = count, dropped_segs
+        t_part = "" if frame_vad is not None else f" | thresh: {thresh:.4f}"
+        q_part = f" | Q:{seg_q.qsize()}/{asr_q.qsize()}"
+        d_part = f" | drop:{d}" if d > 0 else ""
+        return f"LISTENING [{link_label}] | {pipe_tag} | sentences: {c}{t_part}{q_part}{d_part} | lost: {mic.bad}"
 
-    def emit_recognition(text, lang, seen_texts, trk="", event_tag="", t_start=None):
-        nonlocal ignored, count, info
+    def _inc_ignored():
+        nonlocal ignored
+        with stats_lock:
+            ignored += 1
+
+    def queue_asr_candidate(text, lang, seen_texts, trk="", event_tag="", is_rollover=False, t_emit=None):
         text = re.sub(r"\s+", " ", text).strip()
         if not text or text in seen_texts:
             return False
@@ -304,43 +343,16 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
 
         kind = detect_speech_kind(text, lang, event_tag=event_tag)
         if src_mode == "zh" and kind != "zh":
-            ignored += 1
+            _inc_ignored()
             return False
         if src_mode == "en" and kind not in ("en", "zh"):
-            ignored += 1
+            _inc_ignored()
+            return False
+        if kind not in ("zh", "en"):
+            _inc_ignored()
             return False
 
-        if kind == "zh":
-            raw_out, norm_text, detected, route = translate_chinese(
-                mt,
-                normalizer,
-                text,
-                lang,
-                out_mode,
-                beam_size=beam_size,
-                pivot_yue=pivot_yue,
-            )
-            final = hinglish(raw_out, source_chinese=text) if out_mode == "hinglish" else raw_out.upper()
-            lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
-            dialect_note = f" | {normalizer.get_dialect_summary(detected)}" if detected else ""
-            norm_note = f" -> {norm_text}" if norm_text != text else ""
-            info = f"#{count+1} {trk}[{route}]{lat_tag}{dialect_note} {text}{norm_note}\n    [OUT] {raw_out} -> {final}"
-        elif kind == "en":
-            if out_mode == "en":
-                final = text.upper()
-                lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
-                info = f"#{count+1} {trk}[EN]{lat_tag} {final}"
-            else:
-                raw_out = translate_from(mt, text, "eng_Latn", "hin_Deva", beam_size=beam_size)
-                final = hinglish(raw_out)
-                lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
-                info = f"#{count+1} {trk}[EN->HI]{lat_tag} {text}\n    [HI] {raw_out} -> {final}"
-        else:
-            ignored += 1
-            return False
-
-        count += 1
-        lcd.push_sentence(final, listening_status(), info)
+        put_bounded_drop_oldest(asr_q, (kind, text, lang, trk, is_rollover, t_emit))
         return True
 
     def _is_clean_solo(text, lang_tag, event_tag=""):
@@ -357,14 +369,13 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     def _within_sep_budget(t_start):
         return t_start is None or (time.perf_counter() - t_start) <= (max_latency_sec * 0.65)
 
-    def _run_asr_pass(sig, seen_texts, allow_sep=True, t_start=None):
-        nonlocal ignored
+    def _run_asr_pass(sig, seen_texts, allow_sep=True, t_start=None, floor_rms=0.0, is_rollover=False):
         pk = float(np.abs(sig).max())
         if pk < 1e-4:
             return False, None, False
 
         if acoustic_gate:
-            ok, _ = passes_acoustic_gate(sig)
+            ok, _ = passes_acoustic_gate(sig, noise_floor_rms=floor_rms)
             if not ok:
                 return False, None, False
 
@@ -380,7 +391,10 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     raw_text, raw_lang, raw_ev, _ = asr_detailed(rec, sig / pk * 0.8)
                     raw_clean = re.sub(r"\s+", " ", raw_text).strip()
                     diag = (raw_clean, raw_lang)
-                    if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+                    if queue_asr_candidate(
+                        raw_clean, raw_lang, seen_texts,
+                        event_tag=raw_ev, is_rollover=is_rollover, t_emit=t_start,
+                    ):
                         return True, diag, False
 
                 if allow_sep and separator is not None and sep_mode != "off" and _within_sep_budget(t_start):
@@ -391,14 +405,20 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                             continue
                         text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
                         trk = f"[T{t_idx+1}] " if len(tracks) > 1 else ""
-                        if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
+                        if queue_asr_candidate(
+                            text, lang, seen_texts, trk=trk,
+                            event_tag=ev, is_rollover=is_rollover, t_emit=t_start,
+                        ):
                             return True, (text, lang), False
 
                 if sep_mode == "always" and diag is None:
                     raw_text, raw_lang, raw_ev, _ = asr_detailed(rec, sig / pk * 0.8)
                     raw_clean = re.sub(r"\s+", " ", raw_text).strip()
                     diag = (raw_clean, raw_lang)
-                    if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+                    if queue_asr_candidate(
+                        raw_clean, raw_lang, seen_texts,
+                        event_tag=raw_ev, is_rollover=is_rollover, t_emit=t_start,
+                    ):
                         return True, diag, False
 
                 raw_lang = diag[1] if diag else ""
@@ -415,10 +435,13 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                             continue
                         text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
                         trk = f"[T{t_idx+1}] "
-                        if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
+                        if queue_asr_candidate(
+                            text, lang, seen_texts, trk=trk,
+                            event_tag=ev, is_rollover=is_rollover, t_emit=t_start,
+                        ):
                             return True, (text, lang), False
 
-            ignored += 1
+            _inc_ignored()
             return False, ("", f"<|{lid_lang}|>"), True
 
         # Standard path (--src auto / --src en / --no-lid)
@@ -428,11 +451,17 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         confirmed_non_zh = src_mode == "zh" and normalize_tag(raw_lang) in ("en", "ja", "ko")
 
         if not allow_sep or separator is None or sep_mode == "off" or not _within_sep_budget(t_start):
-            emitted = emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start)
+            emitted = queue_asr_candidate(
+                raw_clean, raw_lang, seen_texts,
+                event_tag=raw_ev, is_rollover=is_rollover, t_emit=t_start,
+            )
             return emitted, diag, (confirmed_non_zh and not emitted)
 
         if sep_mode == "auto" and _is_clean_solo(raw_clean, raw_lang, event_tag=raw_ev):
-            if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+            if queue_asr_candidate(
+                raw_clean, raw_lang, seen_texts,
+                event_tag=raw_ev, is_rollover=is_rollover, t_emit=t_start,
+            ):
                 return True, diag, False
 
         emitted = False
@@ -443,121 +472,266 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                 continue
             text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
             trk = f"[T{t_idx+1}] " if len(tracks) > 1 else ""
-            if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
+            if queue_asr_candidate(
+                text, lang, seen_texts, trk=trk,
+                event_tag=ev, is_rollover=is_rollover, t_emit=t_start,
+            ):
                 emitted = True
         if not emitted and raw_clean:
-            emitted = emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start)
+            emitted = queue_asr_candidate(
+                raw_clean, raw_lang, seen_texts,
+                event_tag=raw_ev, is_rollover=is_rollover, t_emit=t_start,
+            )
         return emitted, diag, (confirmed_non_zh and not emitted)
 
-    def process_audio(audio, raw_audio=None):
+    def asr_worker():
         nonlocal info
-        if len(audio) < int(0.22 * SR):
-            return False
-        t_start = time.perf_counter()
-        seen_texts = set()
-
-        translated_any, last_diag, confirmed_non_zh = _run_asr_pass(
-            audio, seen_texts, allow_sep=True, t_start=t_start
-        )
-
-        # Fallback to pre-denoised AGC audio if denoiser over-suppressed quiet/phone speech
-        if (
-            not translated_any
-            and not confirmed_non_zh
-            and denoiser is not None
-            and raw_audio is not None
-            and len(raw_audio) >= int(0.22 * SR)
-            and (time.perf_counter() - t_start) <= (max_latency_sec * 0.65)
-        ):
-            translated_any, raw_diag, _ = _run_asr_pass(
-                raw_audio, seen_texts, allow_sep=False, t_start=t_start
-            )
-            if raw_diag is not None and (last_diag is None or not last_diag[0]):
-                last_diag = raw_diag
-
-        if not translated_any:
-            if src_mode == "zh":
-                lcd.set_status_only(
-                    f"LISTENING [{link_label}] | {pipe_tag} | sentences: {count} | non-ZH ignored: {ignored} | lost: {mic.bad}",
-                    info,
+        while True:
+            try:
+                audio, raw_audio, is_rollover, t_emit, floor_rms = seg_q.get()
+                if len(audio) < int(0.22 * SR):
+                    continue
+                seen_texts = set()
+                translated_any, last_diag, confirmed_non_zh = _run_asr_pass(
+                    audio,
+                    seen_texts,
+                    allow_sep=True,
+                    t_start=t_emit,
+                    floor_rms=floor_rms,
+                    is_rollover=is_rollover,
                 )
-            else:
-                diag_txt, diag_lang = last_diag if last_diag else ("", "?")
-                info = f"[SKIP] ASR=[{diag_lang or '?'}] {diag_txt!r} | rms={rms(audio):.4f}"
-                lcd.set_status_only(listening_status(), info)
-        return translated_any
+
+                # Fallback to pre-denoised AGC audio if denoiser over-suppressed quiet/phone speech
+                if (
+                    not translated_any
+                    and not confirmed_non_zh
+                    and denoiser is not None
+                    and raw_audio is not None
+                    and len(raw_audio) >= int(0.22 * SR)
+                    and (time.perf_counter() - t_emit) <= (max_latency_sec * 0.65)
+                ):
+                    translated_any, raw_diag, _ = _run_asr_pass(
+                        raw_audio,
+                        seen_texts,
+                        allow_sep=False,
+                        t_start=t_emit,
+                        floor_rms=floor_rms,
+                        is_rollover=is_rollover,
+                    )
+                    if raw_diag is not None and (last_diag is None or not last_diag[0]):
+                        last_diag = raw_diag
+
+                if not translated_any:
+                    with stats_lock:
+                        c, ig = count, ignored
+                        if src_mode != "zh":
+                            diag_txt, diag_lang = last_diag if last_diag else ("", "?")
+                            info = f"[SKIP] ASR=[{diag_lang or '?'}] {diag_txt!r} | rms={rms(audio):.4f}"
+                        cur_info = info
+                    if src_mode == "zh":
+                        lcd.set_status_only(
+                            f"LISTENING [{link_label}] | {pipe_tag} | sentences: {c} | non-ZH ignored: {ig} | Q:{seg_q.qsize()}/{asr_q.qsize()} | lost: {mic.bad}",
+                            cur_info,
+                        )
+                    else:
+                        lcd.set_status_only(listening_status(), cur_info)
+            except Exception as exc:
+                with stats_lock:
+                    info = f"[ASR ERR] {exc}"
+
+    def mt_worker():
+        nonlocal count, info
+        prev_zh = ""
+        while True:
+            try:
+                kind, text, lang, trk, is_rollover, t_emit = asr_q.get()
+                if kind == "zh":
+                    if is_rollover and prev_zh:
+                        text = strip_rollover_overlap(prev_zh, text)
+                        if not text:
+                            continue
+                    prev_zh = text
+
+                    raw_out, norm_text, detected, route = translate_chinese(
+                        mt,
+                        normalizer,
+                        text,
+                        lang,
+                        out_mode,
+                        beam_size=beam_size,
+                        pivot_yue=pivot_yue,
+                    )
+                    if not any(ch.isalnum() or ord(ch) >= 0x0900 for ch in (raw_out or "")):
+                        continue
+                    final = hinglish(raw_out, source_chinese=text) if out_mode == "hinglish" else raw_out.upper()
+                    if not final:
+                        continue
+                    lat_tag = f" [{int((time.perf_counter() - t_emit) * 1000)}ms]" if t_emit is not None else ""
+                    dialect_note = f" | {normalizer.get_dialect_summary(detected)}" if detected else ""
+                    norm_note = f" -> {norm_text}" if norm_text != text else ""
+                    with stats_lock:
+                        count += 1
+                        num = count
+                        info = f"#{num} {trk}[{route}]{lat_tag}{dialect_note} {text}{norm_note}\n    [OUT] {raw_out} -> {final}"
+                        cur_info = info
+                else:
+                    prev_zh = ""
+                    if out_mode == "en":
+                        final = text.upper()
+                        lat_tag = f" [{int((time.perf_counter() - t_emit) * 1000)}ms]" if t_emit is not None else ""
+                        with stats_lock:
+                            count += 1
+                            num = count
+                            info = f"#{num} {trk}[EN]{lat_tag} {final}"
+                            cur_info = info
+                    else:
+                        raw_out = translate_from(mt, text, "eng_Latn", "hin_Deva", beam_size=beam_size)
+                        if not any(ch.isalnum() or ord(ch) >= 0x0900 for ch in (raw_out or "")):
+                            continue
+                        final = hinglish(raw_out)
+                        if not final:
+                            continue
+                        lat_tag = f" [{int((time.perf_counter() - t_emit) * 1000)}ms]" if t_emit is not None else ""
+                        with stats_lock:
+                            count += 1
+                            num = count
+                            info = f"#{num} {trk}[EN->HI]{lat_tag} {text}\n    [HI] {raw_out} -> {final}"
+                            cur_info = info
+
+                lcd.push_sentence(final, listening_status(), cur_info)
+            except Exception as exc:
+                with stats_lock:
+                    info = f"[MT ERR] {exc}"
+
+    threading.Thread(target=asr_worker, daemon=True).start()
+    threading.Thread(target=mt_worker, daemon=True).start()
+
+    def _enqueue_segment(seg_audio, raw_seg, is_rollover, floor_rms):
+        nonlocal dropped_segs
+        if put_bounded_drop_oldest(
+            seg_q, (seg_audio, raw_seg, is_rollover, time.perf_counter(), floor_rms)
+        ):
+            with stats_lock:
+                dropped_segs += 1
 
     try:
-        if vad is not None:
-            was_speaking = False
-            while True:
-                blk = q.get()
-                if not vad.is_speech:
-                    dropped = False
-                    while q.qsize() > int(3 * BPS):
-                        blk = q.get_nowait()
-                        dropped = True
-                    if dropped:
-                        if agc_ctrl is not None:
-                            agc_ctrl.reset()
-                        if denoiser is not None:
-                            denoiser.reset()
-                        vad.reset()
-                        raw_ring.clear()
+        if frame_vad is not None:
+            pre_roll = deque(maxlen=pre_roll_frames)
+            raw_pre_roll = deque(maxlen=pre_roll_frames)
+            active = []
+            raw_active = []
+            den_buf = np.zeros(0, dtype=np.float32)
+            raw_buf = np.zeros(0, dtype=np.float32)
+            in_speech = False
+            in_rollover = False
+            silence_frames = 0
+            onset_streak = 0
+            speech_frames = 0
+            noise_floor_rms = 0.004
 
-                blk = gain_block(blk)
-                raw_ring.append(blk)
-                blk = clean_block(blk)
+            while True:
+                blk = pcm_q.get()
+                raw_blk = gain_block(blk)
+                den_blk = clean_block(raw_blk)
+                if len(den_blk) > 0:
+                    den_buf = np.concatenate([den_buf, den_blk])
+                raw_buf = np.concatenate([raw_buf, raw_blk])
+                if len(raw_buf) > len(den_buf) + 1024:
+                    raw_buf = raw_buf[-(len(den_buf) + 1024) :]
+
+                while len(den_buf) >= 512:
+                    frame = np.ascontiguousarray(den_buf[:512], dtype=np.float32)
+                    den_buf = den_buf[512:]
+                    if len(raw_buf) >= 512:
+                        raw_frame = np.ascontiguousarray(raw_buf[:512], dtype=np.float32)
+                        raw_buf = raw_buf[512:]
+                    else:
+                        raw_frame = frame
+
+                    level = rms(frame)
+                    prob = frame_vad.predict(frame)
+
+                    if not in_speech:
+                        if prob < 0.35:
+                            noise_floor_rms = 0.96 * noise_floor_rms + 0.04 * level
+                        pre_roll.append(frame)
+                        raw_pre_roll.append(raw_frame)
+
+                        onset_min_rms = max(0.0025, noise_floor_rms * 1.4)
+                        if prob >= onset_thresh and level >= onset_min_rms:
+                            onset_streak += 1
+                            if onset_streak >= onset_debounce:
+                                in_speech = True
+                                in_rollover = False
+                                onset_streak = 0
+                                silence_frames = 0
+                                speech_frames = onset_debounce
+                                active = list(pre_roll)
+                                raw_active = list(raw_pre_roll)
+                                pre_roll.clear()
+                                raw_pre_roll.clear()
+                                lcd.set_status_only(f"SPEAKING... [{link_label}] ({pipe_tag})")
+                        else:
+                            onset_streak = 0
+                    else:
+                        active.append(frame)
+                        raw_active.append(raw_frame)
+                        if prob >= sustain_thresh:
+                            silence_frames = 0
+                            speech_frames += 1
+                        else:
+                            silence_frames += 1
+
+                        reached_end = silence_frames >= sil_frames
+                        reached_max = len(active) >= max_frames
+                        if reached_end or reached_max:
+                            density = speech_frames / max(len(active), 1)
+                            if len(active) >= min_frames and density >= min_density:
+                                _enqueue_segment(
+                                    np.concatenate(active),
+                                    np.concatenate(raw_active),
+                                    is_rollover=in_rollover,
+                                    floor_rms=noise_floor_rms,
+                                )
+
+                            if reached_end:
+                                active.clear()
+                                raw_active.clear()
+                                in_speech = False
+                                in_rollover = False
+                                silence_frames = 0
+                                speech_frames = 0
+                                lcd.set_status_only(listening_status(), info)
+                            else:
+                                active = active[-overlap_frames:]
+                                raw_active = raw_active[-overlap_frames:]
+                                speech_frames = len(active)
+                                silence_frames = 0
+                                in_rollover = True
+                                frame_vad.reset()
+        else:
+            preroll = deque(maxlen=pre_roll_frames)
+            raw_preroll = deque(maxlen=pre_roll_frames)
+            utt = []
+            raw_utt = []
+            in_utt = False
+            in_rollover = False
+            silence = 0
+            utt_peak = 0.0
+            min_speech_blocks = max(5, int(0.22 * BPS))
+
+            while True:
+                blk = pcm_q.get()
+                raw_blk = gain_block(blk)
+                blk = clean_block(raw_blk)
                 if len(blk) == 0:
                     continue
-
-                segments = vad.accept(blk)
-                speaking = vad.is_speech
-                if speaking and not was_speaking:
-                    lcd.set_status_only(f"SPEAKING... [{link_label}] ({pipe_tag})")
-                    was_speaking = True
-
-                if segments:
-                    raw_cat = np.concatenate(list(raw_ring)) if raw_ring else None
-                    tail = 0 if vad.is_speech else int(silence_sec * SR)
-                    for seg_audio in segments:
-                        raw_seg = None
-                        if raw_cat is not None and len(raw_cat) >= len(seg_audio):
-                            end = max(len(seg_audio), len(raw_cat) - tail)
-                            start = max(0, end - len(seg_audio))
-                            raw_seg = raw_cat[start:end]
-                        lcd.set_status_only(f"TRANSLATING... [{link_label}] ({pipe_tag})", info)
-                        process_audio(seg_audio, raw_audio=raw_seg)
-                    was_speaking = vad.is_speech
-                    if not was_speaking:
-                        lcd.set_status_only(listening_status(), info)
-                elif not speaking and was_speaking:
-                    was_speaking = False
-                    lcd.set_status_only(listening_status(), info)
-        else:
-            while True:
-                blk = q.get()
+                level = rms(blk)
 
                 if not in_utt:
-                    # Prevent idle queue buildup if CPU was momentarily busy
-                    dropped = False
-                    while q.qsize() > int(3 * BPS):
-                        blk = q.get_nowait()
-                        dropped = True
-                    if dropped:
-                        if agc_ctrl is not None:
-                            agc_ctrl.reset()
-                        if denoiser is not None:
-                            denoiser.reset()
-
-                    raw_blk = gain_block(blk)
-                    blk = clean_block(raw_blk)
-                    if len(blk) == 0:
-                        continue
-                    level = rms(blk)
-
                     if level > thresh:
                         in_utt = True
+                        in_rollover = False
                         utt = list(preroll) + [blk]
                         raw_utt = list(raw_preroll) + [raw_blk]
                         silence = 0
@@ -566,44 +740,44 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     else:
                         preroll.append(blk)
                         raw_preroll.append(raw_blk)
-                        # Gently adapt noise floor during silence so VAD never drifts or hangs
                         if not manual_thresh:
                             noise_ema = 0.985 * noise_ema + 0.015 * level
                             thresh = min(max(min_thresh, noise_ema * 3.2), 0.07)
                     continue
 
-                raw_blk = gain_block(blk)
-                blk = clean_block(raw_blk)
-                if len(blk) == 0:
-                    continue
-                level = rms(blk)
-
-                # Inside an active sentence
                 utt.append(blk)
                 raw_utt.append(raw_blk)
                 if level > utt_peak:
                     utt_peak = min(level, 0.5)
 
-                # Count as active speech only if above noise threshold AND not >82% below speech peak
                 still_speaking = (level > thresh) and (level > utt_peak * 0.18)
                 silence = 0 if still_speaking else (silence + 1)
 
-                if silence >= sil_blocks or len(utt) >= max_blocks:
-                    # Trim trailing silence blocks beyond a short tail for cleaner ASR
-                    trim = max(min_speech_blocks, len(utt) - max(0, silence - 4))
-                    finished_blocks = utt[:trim]
-                    finished_raw = raw_utt[:trim]
-                    in_utt = False
-                    utt = []
-                    raw_utt = []
-                    silence = 0
-                    utt_peak = 0.0
-                    preroll.clear()
-                    raw_preroll.clear()
-
-                    lcd.set_status_only(f"TRANSLATING... [{link_label}] ({pipe_tag})", info)
-                    process_audio(np.concatenate(finished_blocks), raw_audio=np.concatenate(finished_raw))
-                    lcd.set_status_only(listening_status(), info)
+                reached_end = silence >= sil_frames
+                reached_max = len(utt) >= max_frames
+                if reached_end or reached_max:
+                    trim = max(min_speech_blocks, len(utt) - max(0, silence - 4)) if reached_end else len(utt)
+                    _enqueue_segment(
+                        np.concatenate(utt[:trim]),
+                        np.concatenate(raw_utt[:trim]),
+                        is_rollover=in_rollover,
+                        floor_rms=noise_ema,
+                    )
+                    if reached_end:
+                        in_utt = False
+                        in_rollover = False
+                        utt = []
+                        raw_utt = []
+                        silence = 0
+                        utt_peak = 0.0
+                        preroll.clear()
+                        raw_preroll.clear()
+                        lcd.set_status_only(listening_status(), info)
+                    else:
+                        utt = utt[-overlap_frames:]
+                        raw_utt = raw_utt[-overlap_frames:]
+                        silence = 0
+                        in_rollover = True
     except KeyboardInterrupt:
         print("\nStopped.")
 
@@ -617,8 +791,8 @@ if __name__ == "__main__":
                     help="Input speech language: 'zh' (Chinese only), 'en' (English), or 'auto' (both)")
     ap.add_argument("--out", default="hinglish", choices=["hinglish", "en"],
                     help="LCD output format: 'hinglish' or 'en'")
-    ap.add_argument("--silence", type=float, default=0.65,
-                    help="Pause duration in seconds that marks end of a sentence (default: 0.65)")
+    ap.add_argument("--silence", type=float, default=0.35,
+                    help="Pause duration in seconds that marks end of a sentence (default: 0.35)")
     ap.add_argument("--thresh", type=float, default=0.0,
                     help="Manual loudness threshold (0 = automatic adaptive threshold)")
     ap.add_argument("--no-denoise", action="store_true",
@@ -631,8 +805,14 @@ if __name__ == "__main__":
                     help="Silero VAD speech probability threshold (default: 0.32)")
     ap.add_argument("--no-agc", action="store_true",
                     help="Disable automatic gain control boost before VAD/denoiser")
-    ap.add_argument("--max-utt", type=float, default=4.0,
-                    help="Max utterance length in seconds before chunking (default: 4.0)")
+    ap.add_argument("--max-utt", type=float, default=2.6,
+                    help="Max utterance length in seconds before zero-gap rollover (default: 2.6)")
+    ap.add_argument("--overlap", type=float, default=0.128,
+                    help="Overlap duration in seconds kept across continuous rollover cuts (default: 0.128)")
+    ap.add_argument("--asr-threads", type=int, default=0,
+                    help="SenseVoice CPU threads (0 = auto: 2 on <=6-core boards, 4 otherwise)")
+    ap.add_argument("--mt-threads", type=int, default=0,
+                    help="NLLB CTranslate2 CPU threads (0 = auto: 2 on <=6-core boards, 4 otherwise)")
     ap.add_argument("--no-separate", action="store_true",
                     help="Disable 2-speaker speech separation (alias for --sep-mode off)")
     ap.add_argument("--sep-mode", default="auto", choices=["auto", "always", "off"],
@@ -678,4 +858,7 @@ if __name__ == "__main__":
         pivot_yue=not a.no_pivot_yue,
         acoustic_gate=not a.no_acoustic_gate,
         max_latency_sec=a.max_latency,
+        overlap_sec=a.overlap,
+        asr_threads=a.asr_threads,
+        mt_threads=a.mt_threads,
     )
