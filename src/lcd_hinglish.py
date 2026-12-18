@@ -143,7 +143,7 @@ def load_mt(device="cpu", compute_type="int8", intra_threads=4):
     tok = AutoTokenizer.from_pretrained(NLLB_TOKENIZER, src_lang="zho_Hans")
     return tr, tok
 
-def translate(mt, text, tgt, beam_size=1, max_decoding_length=96):
+def translate(mt, text, tgt, beam_size=1, max_decoding_length=64):
     tr, tok = mt
     src = tok.convert_ids_to_tokens(tok.encode(text))
     out = tr.translate_batch(
@@ -151,6 +151,8 @@ def translate(mt, text, tgt, beam_size=1, max_decoding_length=96):
         target_prefix=[[tgt]],
         beam_size=beam_size,
         max_decoding_length=max_decoding_length,
+        repetition_penalty=1.3,
+        no_repeat_ngram_size=3,
     )
     return tok.decode(tok.convert_tokens_to_ids(out[0].hypotheses[0][1:]))
 

@@ -19,7 +19,7 @@ if __name__ == "__main__":
                     help="Spoken input language: 'auto' (default, EN+ZH), 'en', or 'zh'")
     ap.add_argument("--out", default="en", choices=["hinglish", "en"],
                     help="Output on LCD: 'en' (default for test) or 'hinglish'")
-    ap.add_argument("--silence", type=float, default=0.35,
+    ap.add_argument("--silence", type=float, default=0.30,
                     help="Pause (seconds) that ends a sentence and prints to next line")
     ap.add_argument("--thresh", type=float, default=0.0)
     ap.add_argument("--no-denoise", action="store_true",
@@ -32,8 +32,8 @@ if __name__ == "__main__":
                     help="Silero VAD speech probability threshold (default: 0.32)")
     ap.add_argument("--no-agc", action="store_true",
                     help="Disable automatic gain control boost before VAD/denoiser")
-    ap.add_argument("--max-utt", type=float, default=2.6,
-                    help="Max utterance length in seconds before zero-gap rollover (default: 2.6)")
+    ap.add_argument("--max-utt", type=float, default=2.0,
+                    help="Max utterance length in seconds before zero-gap rollover (default: 2.0)")
     ap.add_argument("--no-separate", action="store_true",
                     help="Disable 2-speaker speech separation (alias for --sep-mode off)")
     ap.add_argument("--sep-mode", default="auto", choices=["auto", "always", "off"],
@@ -64,7 +64,7 @@ if __name__ == "__main__":
         sep_mode="off" if a.no_separate else a.sep_mode,
         sep_model=a.sep_model,
         sep_device=a.sep_device,
-        agc=not a.no_agc,
-        use_lid=not a.no_lid,
+        agc=False,
+        use_lid=False,
         lid_dir=a.lid_dir,
     )

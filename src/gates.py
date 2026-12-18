@@ -66,7 +66,7 @@ def check_zh_gate(
     text: str,
     lang_tag: str = "",
     event_tag: str = "",
-    min_ratio: float = 0.80,
+    min_ratio: float = 0.65,
     min_chars: int = 2,
 ) -> tuple[bool, float, str]:
     """Validate that an ASR result is genuine Chinese/dialect speech rather than noise or hallucination."""
@@ -99,7 +99,7 @@ def check_zh_gate(
             prev = ch
             if run > max_run:
                 max_run = run
-        elif ch.isalnum():
+        elif ch.isalpha():
             total += 1
             prev = ""
             run = 0
