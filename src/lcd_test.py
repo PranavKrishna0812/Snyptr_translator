@@ -5,10 +5,10 @@ result on the next line of the 16x2 LCD and immediately continues listening for 
 """
 import argparse
 from esp32_mic import WIFI_PORT
-from beamformer import VALID_MIC_MODES
 from lcd_main import run_continuous
 from denoiser import DEFAULT_DENOISER_MODEL
 from separator import DEFAULT_SEP_MODEL
+from lid import DEFAULT_LID_DIR
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -40,12 +40,12 @@ if __name__ == "__main__":
                     help="2-speaker separation mode: 'auto' (skip when audio is already clean solo speech), 'always', or 'off'")
     ap.add_argument("--sep-model", default=DEFAULT_SEP_MODEL,
                     help="Path to MossFormer2 2-speaker separation ONNX model")
-    ap.add_argument("--sep-device", default="auto", choices=["auto", "dml", "cpu"],
+    ap.add_argument("--sep-device", default="auto", choices=["auto", "cuda", "dml", "cpu"],
                     help="Execution provider for speech separation (default: auto)")
-    ap.add_argument("--mic-mode", default="sum", choices=VALID_MIC_MODES,
-                    help="Dual-mic combining mode over Wi-Fi UDP: sum, cardioid, nlms, left, right (default: sum)")
-    ap.add_argument("--mic-spacing", type=float, default=4.0,
-                    help="Physical spacing in cm between front/rear mics for cardioid (default: 4.0)")
+    ap.add_argument("--no-lid", action="store_true",
+                    help="Disable Whisper-tiny pre-ASR Chinese language gate in --src zh mode")
+    ap.add_argument("--lid-dir", default=DEFAULT_LID_DIR,
+                    help="Directory containing Whisper-tiny int8 LID ONNX files")
     a = ap.parse_args()
 
     run_continuous(
@@ -64,7 +64,7 @@ if __name__ == "__main__":
         sep_mode="off" if a.no_separate else a.sep_mode,
         sep_model=a.sep_model,
         sep_device=a.sep_device,
-        mic_mode=a.mic_mode,
-        mic_spacing_cm=a.mic_spacing,
         agc=not a.no_agc,
+        use_lid=not a.no_lid,
+        lid_dir=a.lid_dir,
     )

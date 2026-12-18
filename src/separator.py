@@ -76,18 +76,26 @@ class SpeechSeparator:
         avail = ort.get_available_providers()
         if device == "cpu":
             providers = ["CPUExecutionProvider"]
+        elif device == "cuda":
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         elif device == "dml":
             providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
         else:
-            providers = (
-                ["DmlExecutionProvider", "CPUExecutionProvider"]
-                if "DmlExecutionProvider" in avail
-                else ["CPUExecutionProvider"]
-            )
+            if "CUDAExecutionProvider" in avail:
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            elif "DmlExecutionProvider" in avail:
+                providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+            else:
+                providers = ["CPUExecutionProvider"]
 
         self._sess = ort.InferenceSession(str(path), opts, providers=providers)
         self.provider = self._sess.get_providers()[0]
-        self.device_tag = "dml" if "Dml" in self.provider else "cpu"
+        if "CUDA" in self.provider:
+            self.device_tag = "cuda"
+        elif "Dml" in self.provider:
+            self.device_tag = "dml"
+        else:
+            self.device_tag = "cpu"
         self.name = path.stem
         self._in_name = self._sess.get_inputs()[0].name
         self._out_name = self._sess.get_outputs()[0].name
@@ -206,7 +214,7 @@ if __name__ == "__main__":
     ap.add_argument("--in", dest="in_wav", required=True, help="Input 16 kHz mono WAV path")
     ap.add_argument("--out-dir", default=None, help="Optional directory to save track0.wav & track1.wav")
     ap.add_argument("--model", default=DEFAULT_SEP_MODEL, help="Path to MossFormer2 ONNX model")
-    ap.add_argument("--device", default="auto", choices=["auto", "dml", "cpu"], help="Execution provider")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "dml", "cpu"], help="Execution provider")
     ap.add_argument("--asr", action="store_true", help="Compare SenseVoice ASR on raw vs separated tracks")
     a = ap.parse_args()
 

@@ -3,12 +3,14 @@ from collections import deque
 import numpy as np
 
 from esp32_mic import open_mic, SR, SAMPLES, WIFI_PORT
-from beamformer import VALID_MIC_MODES
-from lcd_hinglish import load_asr, asr, load_mt, rms, COLS, ROWS
+from lcd_hinglish import load_asr, asr_detailed, load_mt, rms, COLS, ROWS
 from hinglish_tr import hinglish
+from dialect_normalizer import DialectNormalizer
+from gates import passes_acoustic_gate, check_zh_gate, is_valid_chinese, normalize_tag
 from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
 from vad import DEFAULT_VAD_MODEL, load_silero_vad
 from separator import DEFAULT_SEP_MODEL, load_separator
+from lid import DEFAULT_LID_DIR, load_lid
 
 BPS = SR / SAMPLES          # 31.25 blocks per second (32 ms per block)
 
@@ -90,30 +92,43 @@ class LineByLineLCD:
             self.line_q.put((line, status, info))
 
 
-def translate_from(mt, text, src_lang, tgt_lang):
+def translate_from(mt, text, src_lang, tgt_lang, beam_size=1, max_decoding_length=96):
     tr, tok = mt
     tok.src_lang = src_lang
     src = tok.convert_ids_to_tokens(tok.encode(text))
-    out = tr.translate_batch([src], target_prefix=[[tgt_lang]])
+    out = tr.translate_batch(
+        [src],
+        target_prefix=[[tgt_lang]],
+        beam_size=beam_size,
+        max_decoding_length=max_decoding_length,
+    )
     return tok.decode(tok.convert_tokens_to_ids(out[0].hypotheses[0][1:]))
 
 
-def is_valid_chinese(text, lang_tag):
-    cleaned = re.sub(r"[\s\W_]+", "", text)
-    if not cleaned:
-        return False
-    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
-    latin = len(re.findall(r"[A-Za-z]", text))
-    l = (lang_tag or "").strip("<|>").lower()
-    if cjk == 0 or cjk < latin:
-        return False
-    if cjk == 1 and (latin > 0 or l not in ("", "zh", "yue")):
-        return False
-    return True
+def translate_chinese(mt, normalizer, text, lang_tag, out_mode, beam_size=1, pivot_yue=True):
+    """Normalize Chinese dialect text and translate via optimal route (English pivot for Cantonese)."""
+    norm_text, detected = normalizer.analyze_and_normalize(text)
+    tag = normalize_tag(lang_tag)
+    if tag == "yue":
+        if out_mode == "en":
+            out = translate_from(mt, norm_text, "yue_Hant", "eng_Latn", beam_size=beam_size)
+            route = "YUE->EN"
+        elif pivot_yue:
+            en = translate_from(mt, norm_text, "yue_Hant", "eng_Latn", beam_size=beam_size)
+            out = translate_from(mt, en, "eng_Latn", "hin_Deva", beam_size=beam_size)
+            route = "YUE->EN->HI"
+        else:
+            out = translate_from(mt, norm_text, "yue_Hant", "hin_Deva", beam_size=beam_size)
+            route = "YUE->HI"
+    else:
+        tgt = "hin_Deva" if out_mode == "hinglish" else "eng_Latn"
+        out = translate_from(mt, norm_text, "zho_Hans", tgt, beam_size=beam_size)
+        route = "ZH->HI" if out_mode == "hinglish" else "ZH->EN"
+    return out, norm_text, detected, route
 
 
-def detect_speech_kind(text, lang_tag):
-    if is_valid_chinese(text, lang_tag):
+def detect_speech_kind(text, lang_tag, event_tag=""):
+    if is_valid_chinese(text, lang_tag, event_tag):
         return "zh"
     if re.search(r"[A-Za-z]", text):
         return "en"
@@ -161,9 +176,11 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                    denoise=True, denoise_model=DEFAULT_DENOISER_MODEL,
                    vad_mode="silero", vad_thresh=0.32, max_utt_sec=4.0, vad_model=DEFAULT_VAD_MODEL,
                    sep_mode="auto", sep_model=DEFAULT_SEP_MODEL, sep_device="auto",
-                   mic_mode="sum", mic_spacing_cm=4.0, agc=True):
+                   agc=True, use_lid=True, lid_dir=DEFAULT_LID_DIR,
+                   beam_size=1, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0):
     print("Loading models...")
     rec = load_asr()
+    normalizer = DialectNormalizer()
     denoiser = load_stream_denoiser(denoise_model, enabled=denoise)
     vad = load_silero_vad(
         vad_model,
@@ -173,6 +190,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         max_speech_duration=max_utt_sec,
     )
     separator = load_separator(sep_model, enabled=(sep_mode != "off"), device=sep_device)
+    lid = load_lid(lid_dir, enabled=(use_lid and src_mode == "zh"))
     agc_ctrl = StreamingAGC() if agc else None
     agc_tag = "AGC:ON" if agc_ctrl is not None else "AGC:OFF"
     nr_tag = f"NR:{denoiser.name}" if denoiser else "NR:OFF"
@@ -183,23 +201,14 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         sep_tag = f"SEP:{separator.device_tag}(auto)"
     else:
         sep_tag = f"SEP:{separator.device_tag}"
-    pipe_tag = f"{agc_tag} | {nr_tag} | {vad_tag} | {sep_tag}"
+    lid_tag = " | LID:whisper" if lid is not None else ""
+    pipe_tag = f"{agc_tag} | {nr_tag} | {vad_tag} | {sep_tag}{lid_tag}"
     need_mt = not (src_mode == "en" and out_mode == "en")
     mt = load_mt() if need_mt else None
-    tgt = "hin_Deva" if out_mode == "hinglish" else "eng_Latn"
 
-    mic = open_mic(port=port, wifi=wifi, udp_port=udp_port, mic_mode=mic_mode, mic_spacing_cm=mic_spacing_cm)
+    mic = open_mic(port=port, wifi=wifi, udp_port=udp_port)
     mic.reset_input_buffer()
     link_label = f"UDP {wifi}:{udp_port}" if wifi else (f"Serial {port}" if port else "Laptop Mic")
-
-    def full_pipe_tag():
-        if getattr(mic, "channels", 1) == 2 and hasattr(mic, "beamformer"):
-            m_tag = f"MIC:2ch({mic_mode}:{mic.beamformer.active_tag})"
-        elif getattr(mic, "channels", 1) == 2:
-            m_tag = f"MIC:2ch({mic_mode})"
-        else:
-            m_tag = "MIC:1ch"
-        return f"{m_tag} | {pipe_tag}"
 
     q = queue.Queue()
 
@@ -249,7 +258,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             clean_block(gain_block(first_blk))
         for _ in range(5):
             clean_block(gain_block(q.get()))
-        lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({full_pipe_tag()})")
+        lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({pipe_tag})")
     else:
         print("Calibrating room noise - stay quiet for 1 second...")
         cal = []
@@ -264,7 +273,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         noise_ema = float(np.percentile(cal, 50))
         # Clamp threshold so an accidental cough/tap at boot never locks out later sentences
         thresh = manual_thresh or min(max(min_thresh, noise_ema * 3.0), 0.06)
-        lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({full_pipe_tag()} | thresh {thresh:.4f})")
+        lcd.show_banner("READY - SPEAK", "", f"LISTENING [{link_label}] ({pipe_tag} | thresh {thresh:.4f})")
 
     preroll = deque(maxlen=int(0.35 * BPS))
     raw_preroll = deque(maxlen=int(0.35 * BPS))
@@ -284,16 +293,16 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
 
     def listening_status():
         t_part = "" if vad is not None else f" | thresh: {thresh:.4f}"
-        return f"LISTENING [{link_label}] | {full_pipe_tag()} | sentences: {count}{t_part} | lost: {mic.bad}"
+        return f"LISTENING [{link_label}] | {pipe_tag} | sentences: {count}{t_part} | lost: {mic.bad}"
 
-    def emit_recognition(text, lang, seen_texts, trk=""):
+    def emit_recognition(text, lang, seen_texts, trk="", event_tag="", t_start=None):
         nonlocal ignored, count, info
         text = re.sub(r"\s+", " ", text).strip()
         if not text or text in seen_texts:
             return False
         seen_texts.add(text)
 
-        kind = detect_speech_kind(text, lang)
+        kind = detect_speech_kind(text, lang, event_tag=event_tag)
         if src_mode == "zh" and kind != "zh":
             ignored += 1
             return False
@@ -302,17 +311,30 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             return False
 
         if kind == "zh":
-            raw_out = translate_from(mt, text, "zho_Hans", tgt)
-            final = hinglish(raw_out) if out_mode == "hinglish" else raw_out.upper()
-            info = f"#{count+1} {trk}[ZH] {text}\n    [OUT] {raw_out} -> {final}"
+            raw_out, norm_text, detected, route = translate_chinese(
+                mt,
+                normalizer,
+                text,
+                lang,
+                out_mode,
+                beam_size=beam_size,
+                pivot_yue=pivot_yue,
+            )
+            final = hinglish(raw_out, source_chinese=text) if out_mode == "hinglish" else raw_out.upper()
+            lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
+            dialect_note = f" | {normalizer.get_dialect_summary(detected)}" if detected else ""
+            norm_note = f" -> {norm_text}" if norm_text != text else ""
+            info = f"#{count+1} {trk}[{route}]{lat_tag}{dialect_note} {text}{norm_note}\n    [OUT] {raw_out} -> {final}"
         elif kind == "en":
             if out_mode == "en":
                 final = text.upper()
-                info = f"#{count+1} {trk}[EN] {final}"
+                lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
+                info = f"#{count+1} {trk}[EN]{lat_tag} {final}"
             else:
-                raw_out = translate_from(mt, text, "eng_Latn", "hin_Deva")
+                raw_out = translate_from(mt, text, "eng_Latn", "hin_Deva", beam_size=beam_size)
                 final = hinglish(raw_out)
-                info = f"#{count+1} {trk}[EN] {text}\n    [HI] {raw_out} -> {final}"
+                lat_tag = f" [{int((time.perf_counter() - t_start) * 1000)}ms]" if t_start is not None else ""
+                info = f"#{count+1} {trk}[EN->HI]{lat_tag} {text}\n    [HI] {raw_out} -> {final}"
         else:
             ignored += 1
             return False
@@ -321,31 +343,97 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         lcd.push_sentence(final, listening_status(), info)
         return True
 
-    def _is_clean_solo(text, lang_tag):
+    def _is_clean_solo(text, lang_tag, event_tag=""):
         cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
         latin = len(re.findall(r"[A-Za-z]", text))
         if src_mode == "zh":
-            return is_valid_chinese(text, lang_tag) and cjk >= 2 and latin == 0
+            return is_valid_chinese(text, lang_tag, event_tag) and cjk >= 2 and latin == 0
         if src_mode == "en":
             return cjk == 0 and latin >= 3
-        return (is_valid_chinese(text, lang_tag) and cjk >= 2 and latin == 0) or (
+        return (is_valid_chinese(text, lang_tag, event_tag) and cjk >= 2 and latin == 0) or (
             cjk == 0 and latin >= 3
         )
 
-    def _run_asr_pass(sig, seen_texts, allow_sep=True):
+    def _within_sep_budget(t_start):
+        return t_start is None or (time.perf_counter() - t_start) <= (max_latency_sec * 0.65)
+
+    def _run_asr_pass(sig, seen_texts, allow_sep=True, t_start=None):
+        nonlocal ignored
         pk = float(np.abs(sig).max())
         if pk < 1e-4:
-            return False, None
-        raw_text, raw_lang = asr(rec, sig / pk * 0.8)
+            return False, None, False
+
+        if acoustic_gate:
+            ok, _ = passes_acoustic_gate(sig)
+            if not ok:
+                return False, None, False
+
+        # Pre-ASR Spoken Language ID gate for strict Chinese-only mode (--src zh)
+        if src_mode == "zh" and lid is not None:
+            lid_lang = lid.detect(sig, SR)
+            if not lid_lang:
+                return False, None, False
+
+            if lid_lang in ("zh", "yue"):
+                diag = None
+                if sep_mode != "always" or not allow_sep or separator is None:
+                    raw_text, raw_lang, raw_ev, _ = asr_detailed(rec, sig / pk * 0.8)
+                    raw_clean = re.sub(r"\s+", " ", raw_text).strip()
+                    diag = (raw_clean, raw_lang)
+                    if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+                        return True, diag, False
+
+                if allow_sep and separator is not None and sep_mode != "off" and _within_sep_budget(t_start):
+                    tracks = separator.active_tracks(sig, SR)
+                    for t_idx, tr_audio in enumerate(tracks):
+                        t_pk = float(np.abs(tr_audio).max())
+                        if t_pk < 1e-4 or lid.detect(tr_audio, SR) not in ("zh", "yue"):
+                            continue
+                        text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
+                        trk = f"[T{t_idx+1}] " if len(tracks) > 1 else ""
+                        if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
+                            return True, (text, lang), False
+
+                if sep_mode == "always" and diag is None:
+                    raw_text, raw_lang, raw_ev, _ = asr_detailed(rec, sig / pk * 0.8)
+                    raw_clean = re.sub(r"\s+", " ", raw_text).strip()
+                    diag = (raw_clean, raw_lang)
+                    if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+                        return True, diag, False
+
+                raw_lang = diag[1] if diag else ""
+                non_zh = normalize_tag(raw_lang) in ("en", "ja", "ko")
+                return False, diag, non_zh
+
+            # Non-Chinese audio: never run SenseVoice directly on sig; only separate genuine 2-speaker overlap
+            if allow_sep and separator is not None and sep_mode != "off" and _within_sep_budget(t_start):
+                tracks = separator.active_tracks(sig, SR)
+                if len(tracks) >= 2:
+                    for t_idx, tr_audio in enumerate(tracks):
+                        t_pk = float(np.abs(tr_audio).max())
+                        if t_pk < 1e-4 or lid.detect(tr_audio, SR) not in ("zh", "yue"):
+                            continue
+                        text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
+                        trk = f"[T{t_idx+1}] "
+                        if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
+                            return True, (text, lang), False
+
+            ignored += 1
+            return False, ("", f"<|{lid_lang}|>"), True
+
+        # Standard path (--src auto / --src en / --no-lid)
+        raw_text, raw_lang, raw_ev, _ = asr_detailed(rec, sig / pk * 0.8)
         raw_clean = re.sub(r"\s+", " ", raw_text).strip()
         diag = (raw_clean, raw_lang)
+        confirmed_non_zh = src_mode == "zh" and normalize_tag(raw_lang) in ("en", "ja", "ko")
 
-        if separator is None or sep_mode == "off":
-            return emit_recognition(raw_clean, raw_lang, seen_texts), diag
+        if not allow_sep or separator is None or sep_mode == "off" or not _within_sep_budget(t_start):
+            emitted = emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start)
+            return emitted, diag, (confirmed_non_zh and not emitted)
 
-        if allow_sep and sep_mode == "auto" and _is_clean_solo(raw_clean, raw_lang):
-            if emit_recognition(raw_clean, raw_lang, seen_texts):
-                return True, diag
+        if sep_mode == "auto" and _is_clean_solo(raw_clean, raw_lang, event_tag=raw_ev):
+            if emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start):
+                return True, diag, False
 
         emitted = False
         tracks = separator.active_tracks(sig, SR)
@@ -353,38 +441,50 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             t_pk = float(np.abs(tr_audio).max())
             if t_pk < 1e-4:
                 continue
-            text, lang = asr(rec, tr_audio / t_pk * 0.8)
+            text, lang, ev, _ = asr_detailed(rec, tr_audio / t_pk * 0.8)
             trk = f"[T{t_idx+1}] " if len(tracks) > 1 else ""
-            if emit_recognition(text, lang, seen_texts, trk=trk):
+            if emit_recognition(text, lang, seen_texts, trk=trk, event_tag=ev, t_start=t_start):
                 emitted = True
         if not emitted and raw_clean:
-            emitted = emit_recognition(raw_clean, raw_lang, seen_texts)
-        return emitted, diag
+            emitted = emit_recognition(raw_clean, raw_lang, seen_texts, event_tag=raw_ev, t_start=t_start)
+        return emitted, diag, (confirmed_non_zh and not emitted)
 
     def process_audio(audio, raw_audio=None):
         nonlocal info
         if len(audio) < int(0.22 * SR):
             return False
+        t_start = time.perf_counter()
         seen_texts = set()
 
-        translated_any, last_diag = _run_asr_pass(audio, seen_texts, allow_sep=True)
+        translated_any, last_diag, confirmed_non_zh = _run_asr_pass(
+            audio, seen_texts, allow_sep=True, t_start=t_start
+        )
 
         # Fallback to pre-denoised AGC audio if denoiser over-suppressed quiet/phone speech
         if (
             not translated_any
+            and not confirmed_non_zh
             and denoiser is not None
             and raw_audio is not None
             and len(raw_audio) >= int(0.22 * SR)
+            and (time.perf_counter() - t_start) <= (max_latency_sec * 0.65)
         ):
-            translated_any, raw_diag = _run_asr_pass(raw_audio, seen_texts, allow_sep=False)
+            translated_any, raw_diag, _ = _run_asr_pass(
+                raw_audio, seen_texts, allow_sep=False, t_start=t_start
+            )
             if raw_diag is not None and (last_diag is None or not last_diag[0]):
                 last_diag = raw_diag
 
         if not translated_any:
-            diag_txt, diag_lang = last_diag if last_diag else ("", "?")
-            hint = " (use --src auto for EN+ZH)" if (src_mode == "zh" and ignored > 0) else ""
-            info = f"[SKIP] ASR=[{diag_lang or '?'}] {diag_txt!r} | rms={rms(audio):.4f}{hint}"
-            lcd.set_status_only(listening_status(), info)
+            if src_mode == "zh":
+                lcd.set_status_only(
+                    f"LISTENING [{link_label}] | {pipe_tag} | sentences: {count} | non-ZH ignored: {ignored} | lost: {mic.bad}",
+                    info,
+                )
+            else:
+                diag_txt, diag_lang = last_diag if last_diag else ("", "?")
+                info = f"[SKIP] ASR=[{diag_lang or '?'}] {diag_txt!r} | rms={rms(audio):.4f}"
+                lcd.set_status_only(listening_status(), info)
         return translated_any
 
     try:
@@ -414,7 +514,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                 segments = vad.accept(blk)
                 speaking = vad.is_speech
                 if speaking and not was_speaking:
-                    lcd.set_status_only(f"SPEAKING... [{link_label}] ({full_pipe_tag()})")
+                    lcd.set_status_only(f"SPEAKING... [{link_label}] ({pipe_tag})")
                     was_speaking = True
 
                 if segments:
@@ -426,7 +526,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                             end = max(len(seg_audio), len(raw_cat) - tail)
                             start = max(0, end - len(seg_audio))
                             raw_seg = raw_cat[start:end]
-                        lcd.set_status_only(f"TRANSLATING... [{link_label}] ({full_pipe_tag()})", info)
+                        lcd.set_status_only(f"TRANSLATING... [{link_label}] ({pipe_tag})", info)
                         process_audio(seg_audio, raw_audio=raw_seg)
                     was_speaking = vad.is_speech
                     if not was_speaking:
@@ -462,7 +562,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                         raw_utt = list(raw_preroll) + [raw_blk]
                         silence = 0
                         utt_peak = level
-                        lcd.set_status_only(f"SPEAKING... [{link_label}] ({full_pipe_tag()} | level {level:.3f})")
+                        lcd.set_status_only(f"SPEAKING... [{link_label}] ({pipe_tag} | level {level:.3f})")
                     else:
                         preroll.append(blk)
                         raw_preroll.append(raw_blk)
@@ -501,7 +601,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     preroll.clear()
                     raw_preroll.clear()
 
-                    lcd.set_status_only(f"TRANSLATING... [{link_label}] ({full_pipe_tag()})", info)
+                    lcd.set_status_only(f"TRANSLATING... [{link_label}] ({pipe_tag})", info)
                     process_audio(np.concatenate(finished_blocks), raw_audio=np.concatenate(finished_raw))
                     lcd.set_status_only(listening_status(), info)
     except KeyboardInterrupt:
@@ -539,12 +639,20 @@ if __name__ == "__main__":
                     help="2-speaker separation mode: 'auto' (skip when audio is already clean solo speech), 'always', or 'off'")
     ap.add_argument("--sep-model", default=DEFAULT_SEP_MODEL,
                     help="Path to MossFormer2 2-speaker separation ONNX model")
-    ap.add_argument("--sep-device", default="auto", choices=["auto", "dml", "cpu"],
+    ap.add_argument("--sep-device", default="auto", choices=["auto", "cuda", "dml", "cpu"],
                     help="Execution provider for speech separation (default: auto)")
-    ap.add_argument("--mic-mode", default="sum", choices=VALID_MIC_MODES,
-                    help="Dual-mic combining mode over Wi-Fi UDP: sum, cardioid, nlms, left, right (default: sum)")
-    ap.add_argument("--mic-spacing", type=float, default=4.0,
-                    help="Physical spacing in cm between front/rear mics for cardioid (default: 4.0)")
+    ap.add_argument("--no-lid", action="store_true",
+                    help="Disable Whisper-tiny pre-ASR Chinese language gate in --src zh mode")
+    ap.add_argument("--lid-dir", default=DEFAULT_LID_DIR,
+                    help="Directory containing Whisper-tiny int8 LID ONNX files")
+    ap.add_argument("--beam-size", type=int, default=1,
+                    help="CTranslate2 NMT beam size (default: 1 for fast greedy decoding)")
+    ap.add_argument("--no-pivot-yue", action="store_true",
+                    help="Disable English pivot (yue->en->hi) for Cantonese speech")
+    ap.add_argument("--no-acoustic-gate", action="store_true",
+                    help="Disable 200-3500 Hz spectral speech band / RMS acoustic gate")
+    ap.add_argument("--max-latency", type=float, default=5.0,
+                    help="Target max post-VAD processing budget in seconds (default: 5.0)")
     a = ap.parse_args()
 
     run_continuous(
@@ -563,7 +671,11 @@ if __name__ == "__main__":
         sep_mode="off" if a.no_separate else a.sep_mode,
         sep_model=a.sep_model,
         sep_device=a.sep_device,
-        mic_mode=a.mic_mode,
-        mic_spacing_cm=a.mic_spacing,
         agc=not a.no_agc,
+        use_lid=not a.no_lid,
+        lid_dir=a.lid_dir,
+        beam_size=a.beam_size,
+        pivot_yue=not a.no_pivot_yue,
+        acoustic_gate=not a.no_acoustic_gate,
+        max_latency_sec=a.max_latency,
     )

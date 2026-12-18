@@ -21,6 +21,7 @@ from denoiser import DEFAULT_DENOISER_MODEL, StreamDenoiser
 from hinglish_tr import hinglish
 from lcd_hinglish import SR, asr, load_asr, load_mt
 from lcd_main import is_valid_chinese, translate_from
+from lid import DEFAULT_LID_DIR, LanguageID
 from separator import DEFAULT_SEP_MODEL, SpeechSeparator
 from vad import DEFAULT_VAD_MODEL, SileroVAD
 
@@ -104,6 +105,8 @@ def main() -> int:
         ("DPDFNet4 Denoiser", DEFAULT_DENOISER_MODEL),
         ("Silero VAD", DEFAULT_VAD_MODEL),
         ("MossFormer2 Separator", DEFAULT_SEP_MODEL),
+        ("Whisper-tiny LID Enc", f"{DEFAULT_LID_DIR}/tiny-encoder.int8.onnx"),
+        ("Whisper-tiny LID Dec", f"{DEFAULT_LID_DIR}/tiny-decoder.int8.onnx"),
     ]
     for label, rel_path in required_assets:
         p = Path(rel_path)
@@ -246,9 +249,17 @@ def main() -> int:
         failures.append(f"Stage 3 MossFormer2 error: {exc}")
         print(f"  [FAIL] {exc}")
 
-    # 6. Stage 4: SenseVoice ASR + Strict Chinese Filter
-    _section("6. Stage 4 - SenseVoice ASR & Strict Chinese Filter")
+    # 6. Stage 4: Whisper-tiny LID + SenseVoice ASR + Strict Chinese Filter
+    _section("6. Stage 4 - Whisper-tiny LID, SenseVoice ASR & Strict Chinese Filter")
     try:
+        t0 = time.perf_counter()
+        lid = LanguageID()
+        lid_load = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        lid_lang = lid.detect(test_wav, wav_sr)
+        lid_ms = (time.perf_counter() - t0) * 1000.0
+        latencies["lid_ms"] = lid_ms
+
         t0 = time.perf_counter()
         rec = load_asr()
         asr_load = time.perf_counter() - t0
@@ -260,18 +271,28 @@ def main() -> int:
         latencies["asr_ms"] = asr_ms
 
         f_en = is_valid_chinese("hello hello", "<|zh|>")
+        f_yue = is_valid_chinese("哈哈哈哈哈哈哈。", "<|yue|>")
+        f_mix = is_valid_chinese("哈哈 hello 哈哈。", "<|zh|>")
         f_punct = is_valid_chinese("。", "<|zh|>")
         f_zh = is_valid_chinese("前面有两个人靠近哨所", "<|zh|>")
 
+        print(f"  LID load / test:  {lid_load:.3f}s | test_mic.wav -> '{lid_lang}' ({lid_ms:.1f} ms)")
         print(f"  ASR load:         {asr_load:.3f}s")
         print(f"  test_mic.wav ASR: [{lang or '?'}] {txt} ({asr_ms:.1f} ms)")
-        print(f"  Filter checks:    en_reject={not f_en}, punct_reject={not f_punct}, zh_accept={f_zh}")
-        if f_en or f_punct or not f_zh:
+        print(
+            f"  Filter checks:    en_reject={not f_en}, yue_reject={not f_yue}, "
+            f"mix_reject={not f_mix}, punct_reject={not f_punct}, zh_accept={f_zh}"
+        )
+        if not lid_lang or lid_lang == "zh":
+            failures.append(
+                f"Whisper-tiny LID failed to reject non-Chinese test_mic.wav (got {lid_lang!r})"
+            )
+        elif f_en or f_yue or f_mix or f_punct or not f_zh:
             failures.append("Strict Chinese filter validation failed")
         else:
             print("  [PASS]")
     except Exception as exc:
-        failures.append(f"Stage 4 SenseVoice ASR error: {exc}")
+        failures.append(f"Stage 4 LID/ASR error: {exc}")
         print(f"  [FAIL] {exc}")
 
     # 7. Stage 5: NLLB-200 + Hinglish Pipeline

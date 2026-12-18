@@ -54,6 +54,16 @@ New-Item -ItemType Directory -Force -Path models\separator | Out-Null
 curl.exe -L -o models\separator\mossformer2_ss_16k.onnx https://huggingface.co/LaToucheCarre/LaToucheCarre-Reunions-Separation-MossFormer2-SS-16K-FP32-ONNX/resolve/main/latouchecarre-mossformer2-ss-16k-fp32.onnx
 ```
 
+### Pre-ASR Spoken Language ID Gate (`models/lid/`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\lid | Out-Null
+curl.exe -L -o whisper-tiny.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+tar.exe -xjf whisper-tiny.tar.bz2
+Move-Item -Force sherpa-onnx-whisper-tiny\tiny-encoder.int8.onnx models\lid\
+Move-Item -Force sherpa-onnx-whisper-tiny\tiny-decoder.int8.onnx models\lid\
+Remove-Item -Recurse -Force sherpa-onnx-whisper-tiny, whisper-tiny.tar.bz2
+```
+
 ---
 
 ## 3. ESP32-S3 Hardware & Firmware (`Wi-Fi UDP`)
@@ -103,7 +113,7 @@ Always run commands from the **repository root**:
    # Continuous English speech -> English text on LCD:
    python src/lcd_test.py --wifi 192.168.4.1 --src en --out en
    ```
-   *(Add `--silence 0.5` for faster end-of-sentence cutoff. Real-time **DPDFNet** noise cancellation, **Silero VAD** (`--vad silero|rms`, `--max-utt 4.0`), and **MossFormer2** 2-speaker GPU separation (`--sep-mode auto|always|off`, `--no-separate`, `--sep-device auto|dml|cpu`) are enabled by default. Run `python src/system_diagnostic.py` to benchmark all stages.)*
+   *(Add `--silence 0.5` for faster end-of-sentence cutoff. Real-time **DPDFNet** noise cancellation, **Silero VAD** (`--vad silero|rms`, `--max-utt 4.0`), **MossFormer2** 2-speaker GPU separation (`--sep-mode auto|always|off`, `--no-separate`, `--sep-device auto|dml|cpu`), and the **Whisper-tiny** pre-ASR Chinese-only LID gate in `--src zh` mode (`--no-lid` to disable) are enabled by default. Run `python src/system_diagnostic.py` to benchmark all stages.)*
 
 ### Test Wi-Fi UDP Locally Without Hardware
 Run the simulated ESP32-S3 UDP pod in Terminal 1 and `lcd_main.py` in Terminal 2:
@@ -124,6 +134,7 @@ python src/lcd_main.py --wifi 127.0.0.1 --src auto --out hinglish
 - `src/denoiser.py` — Real-time streaming & offline 16 kHz speech noise cancellation wrapper (`sherpa-onnx` DPDFNet / GTCRN) + WAV benchmark CLI
 - `src/vad.py` — Neural Silero VAD wrapper (`sherpa-onnx` `VoiceActivityDetector`)
 - `src/separator.py` — GPU/DirectML 2-speaker speech separation (`MossFormer2_SS_16K` ONNX) + WAV benchmark CLI
+- `src/lid.py` — Whisper-tiny `int8` pre-ASR Spoken Language Identification gate (`sherpa-onnx`) + WAV CLI
 - `src/system_diagnostic.py` — Full end-to-end hardware, model, latency, and pipeline diagnostic suite
 - `src/esp32_mic.py` — Audio/LCD driver (`WifiMic`, `SerialMic`, `MacMic`) + mic & LCD test CLI
 - `src/hinglish_tr.py` — Hindi Devanagari → uppercase ASCII Hinglish transliterator + custom military/border lexicon

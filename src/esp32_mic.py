@@ -1,18 +1,11 @@
 import argparse, queue, socket, time, wave
-from pathlib import Path
 import numpy as np
 
-from beamformer import DualMicBeamformer, VALID_MIC_MODES
-
 SR = 16000
-SAMPLES = 512                    # mono block size (32 ms @ 16 kHz)
-PACKET = 2 + SAMPLES * 2         # legacy mono UDP / USB packet: 2B seq + 512 int16 samples
+SAMPLES = 512                    # must match the ESP32 firmware
+PACKET = 2 + SAMPLES * 2         # USB: 2 sync bytes + 512 int16 samples
 SYNC = b"\xa5\x5a"
 WIFI_PORT = 5005
-
-STEREO_SAMPLES = 256             # dual-mic stereo frames per UDP packet (16 ms @ 16 kHz)
-STEREO_MAGIC = b"S2"
-STEREO_PACKET = 4 + STEREO_SAMPLES * 4  # 'S2' (2B) + seq (2B) + 256 * [L, R] int16 (1024B) = 1028B
 
 
 class SerialMic:
@@ -23,7 +16,6 @@ class SerialMic:
         self.ser = serial.Serial(port, baud, timeout=0.1)
         self.buf = bytearray()
         self.bad = 0
-        self.channels = 1
 
     def write(self, data):                    # text frame to the LCD
         self.ser.write(data)
@@ -55,9 +47,9 @@ class SerialMic:
 
 
 class WifiMic:
-    """ESP32 over WiFi (UDP). Supports both 2-mic stereo ('S2') and legacy 1-mic mono packets."""
+    """ESP32 over WiFi (UDP). The pod is the access point; we say hello to it."""
 
-    def __init__(self, ip, port=WIFI_PORT, mic_mode="sum", mic_spacing_cm=4.0):
+    def __init__(self, ip, port=WIFI_PORT):
         self.addr = (ip, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -74,12 +66,6 @@ class WifiMic:
         self.last_seq = None
         self.bad = 0                          # packets lost so far
         self.last_hello = 0.0
-        self.mic_mode = mic_mode
-        self.beamformer = DualMicBeamformer(mode=mic_mode, sr=SR, spacing_cm=mic_spacing_cm)
-        self.channels = 1
-        self.last_rms_l = 0.0
-        self.last_rms_r = 0.0
-        self._mono_buf = np.zeros(0, dtype=np.float32)
         self._hello()
 
     def _hello(self):
@@ -108,8 +94,6 @@ class WifiMic:
             self.sock.settimeout(0.1)
         self.last_seq = None
         self.bad = 0
-        self._mono_buf = np.zeros(0, dtype=np.float32)
-        self.beamformer.reset()
 
     def wait_ready(self, timeout=4.0):
         """Confirm bidirectional UDP link with the ESP32-S3 before testing."""
@@ -120,72 +104,27 @@ class WifiMic:
             if now >= next_h:
                 self._hello()
                 next_h = now + 0.35
-            b = self.read_raw_block()
+            b = self.read_block()
             if b is not None:
                 return True
         return False
 
-    def _track_seq(self, seq: int) -> None:
-        if self.last_seq is not None:
-            gap = (seq - self.last_seq - 1) & 0xFFFF
-            if 0 < gap < 1000:
-                self.bad += gap
-        self.last_seq = seq
-
-    def read_raw_block(self):
-        """Read one raw UDP packet: returns (256, 2) for stereo 'S2', (512,) for legacy mono, or None."""
+    def read_block(self):
         if time.time() - self.last_hello > 1.0:
             self._hello()
         try:
             data, _ = self.sock.recvfrom(2048)
         except (socket.timeout, ConnectionResetError, OSError):
             return None
-
-        if len(data) == STEREO_PACKET and data[:2] == STEREO_MAGIC:
-            seq = int.from_bytes(data[2:4], "little")
-            self._track_seq(seq)
-            stereo = (
-                np.frombuffer(data[4:], dtype="<i2")
-                .reshape(STEREO_SAMPLES, 2)
-                .astype(np.float32)
-                / 32768.0
-            )
-            self.channels = 2
-            self.last_rms_l = float(np.sqrt(np.mean(stereo[:, 0] ** 2)))
-            self.last_rms_r = float(np.sqrt(np.mean(stereo[:, 1] ** 2)))
-            return stereo
-
-        if len(data) == 2 + SAMPLES * 2:
-            seq = int.from_bytes(data[:2], "little")
-            self._track_seq(seq)
-            mono = np.frombuffer(data[2:], dtype="<i2").astype(np.float32) / 32768.0
-            self.channels = 1
-            self.last_rms_l = float(np.sqrt(np.mean(mono ** 2)))
-            self.last_rms_r = 0.0
-            return mono
-
-        return None
-
-    def read_block(self):
-        """Read one beamformed mono block of exact length SAMPLES (512 samples = 32 ms)."""
-        while len(self._mono_buf) < SAMPLES:
-            raw = self.read_raw_block()
-            if raw is None:
-                return None
-            if raw.ndim == 1:
-                if len(self._mono_buf) == 0 and len(raw) == SAMPLES:
-                    return raw
-                self._mono_buf = np.concatenate((self._mono_buf, raw)) if len(self._mono_buf) else raw
-            else:
-                mono_part = self.beamformer.process(raw)
-                self._mono_buf = (
-                    np.concatenate((self._mono_buf, mono_part))
-                    if len(self._mono_buf)
-                    else mono_part
-                )
-        out = self._mono_buf[:SAMPLES].copy()
-        self._mono_buf = self._mono_buf[SAMPLES:]
-        return out
+        if len(data) != 2 + SAMPLES * 2:
+            return None
+        seq = int.from_bytes(data[:2], "little")
+        if self.last_seq is not None:
+            gap = (seq - self.last_seq - 1) & 0xFFFF
+            if 0 < gap < 1000:
+                self.bad += gap
+        self.last_seq = seq
+        return np.frombuffer(data[2:], dtype="<i2").astype(np.float32) / 32768.0
 
 
 class MacMic:
@@ -199,7 +138,6 @@ class MacMic:
             callback=lambda d, f, t, s: self.q.put(d[:, 0].copy()))
         self.stream.start()
         self.bad = 0
-        self.channels = 1
 
     def write(self, data):
         pass
@@ -217,21 +155,12 @@ class MacMic:
             return None
 
 
-def open_mic(port=None, wifi=None, udp_port=WIFI_PORT, mic_mode="sum", mic_spacing_cm=4.0):
+def open_mic(port=None, wifi=None, udp_port=WIFI_PORT):
     if wifi:
-        return WifiMic(wifi, port=udp_port, mic_mode=mic_mode, mic_spacing_cm=mic_spacing_cm)
+        return WifiMic(wifi, port=udp_port)
     if port:
         return SerialMic(port)
     return MacMic()
-
-
-def _write_wav(path: Path, audio: np.ndarray, channels: int) -> None:
-    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(channels)
-        w.setsampwidth(2)
-        w.setframerate(SR)
-        w.writeframes(pcm.tobytes())
 
 
 if __name__ == "__main__":
@@ -239,16 +168,11 @@ if __name__ == "__main__":
     ap.add_argument("--port", default=None, help="ESP32 USB port, e.g. COM3")
     ap.add_argument("--wifi", default=None, help="ESP32 WiFi IP, e.g. 192.168.4.1")
     ap.add_argument("--udp-port", type=int, default=WIFI_PORT, help="ESP32 UDP port (default: 5005)")
-    ap.add_argument("--mic-mode", default="sum", choices=VALID_MIC_MODES,
-                    help="Dual-mic combining mode: sum, cardioid, nlms, left, right (default: sum)")
-    ap.add_argument("--mic-spacing", type=float, default=4.0,
-                    help="Physical spacing in cm between front/rear mics for cardioid (default: 4.0)")
-    ap.add_argument("--out", default="test_mic.wav", help="Output mono WAV path (default: test_mic.wav)")
     ap.add_argument("--lcd-test", default=None, help="Send a 2-row '|'-separated test message to 16x2 LCD")
     ap.add_argument("--seconds", type=float, default=5)
     a = ap.parse_args()
 
-    mic = open_mic(a.port, a.wifi, a.udp_port, mic_mode=a.mic_mode, mic_spacing_cm=a.mic_spacing)
+    mic = open_mic(a.port, a.wifi, a.udp_port)
     print("Source:", f"{a.wifi}:{a.udp_port}" if a.wifi else (a.port or "Local microphone"))
     if a.wifi:
         print(f"Connecting to ESP32-S3 at {a.wifi}:{a.udp_port}...")
@@ -259,7 +183,7 @@ if __name__ == "__main__":
                 "  2. If Windows says 'No internet', click 'Keep / Connect anyway' so it doesn't switch back.\n"
                 "  3. Check that the ESP32-S3 LCD shows 'IP: 192.168.4.1'."
             )
-        print(f"Connected to ESP32-S3 UDP pod! (detected {mic.channels}ch stream, mic_mode={a.mic_mode})")
+        print("Connected to ESP32-S3 UDP pod!")
 
     if a.lcd_test is not None:
         frame_bytes = (a.lcd_test + "\n").encode("ascii", "replace")
@@ -274,66 +198,23 @@ if __name__ == "__main__":
         raise SystemExit(0)
     print(f"Recording {a.seconds}s - speak now...\n")
 
-    raw_blocks, mono_blocks, t0, n = [], [], time.time(), 0
-    read_fn = mic.read_raw_block if hasattr(mic, "read_raw_block") else mic.read_block
+    blocks, t0, n = [], time.time(), 0
     while time.time() - t0 < a.seconds:
-        b = read_fn()
+        b = mic.read_block()
         if b is None:
             continue
-        if b.ndim == 2:
-            raw_blocks.append(b)
-            mono_blocks.append(mic.beamformer.process(b))
-        else:
-            mono_blocks.append(b)
+        blocks.append(b)
         n += 1
         if n % 8 == 0:
-            if b.ndim == 2:
-                lv_l = float(np.sqrt(np.mean(b[:, 0] ** 2)))
-                lv_r = float(np.sqrt(np.mean(b[:, 1] ** 2)))
-                bar_l = "#" * min(int(lv_l * 400), 25)
-                bar_r = "#" * min(int(lv_r * 400), 25)
-                print(f"L:{bar_l:<25} {lv_l:.4f} | R:{bar_r:<25} {lv_r:.4f}")
-            else:
-                level = float(np.sqrt(np.mean(b ** 2)))
-                print(f"{'#' * min(int(level * 400), 60):<60} {level:.4f}")
+            level = float(np.sqrt(np.mean(b ** 2)))
+            print(f"{'#' * min(int(level * 400), 60):<60} {level:.4f}")
 
-    if not mono_blocks:
+    if not blocks:
         raise SystemExit("No audio received. Check the connection and the firmware.")
-
-    out_path = Path(a.out)
-    audio = np.concatenate(mono_blocks)
-    _write_wav(out_path, audio, channels=1)
-    print(f"\nSaved {out_path} | {len(audio)/SR:.1f}s | peak {np.abs(audio).max():.3f} | lost/resync {mic.bad}")
-
-    if raw_blocks:
-        stereo = np.concatenate(raw_blocks, axis=0)
-        stereo_path = out_path.with_name(f"{out_path.stem}_stereo{out_path.suffix}")
-        _write_wav(stereo_path, stereo, channels=2)
-        l_ch, r_ch = stereo[:, 0], stereo[:, 1]
-        l_rms = float(np.sqrt(np.mean(l_ch ** 2)))
-        r_rms = float(np.sqrt(np.mean(r_ch ** 2)))
-        l_pk = float(np.abs(l_ch).max())
-        r_pk = float(np.abs(r_ch).max())
-        diff_rms = float(np.sqrt(np.mean((l_ch - r_ch) ** 2)))
-        lc = l_ch - float(np.mean(l_ch))
-        rc = r_ch - float(np.mean(r_ch))
-        corr = float(np.dot(lc, rc)) / (float(np.linalg.norm(lc) * np.linalg.norm(rc)) + 1e-8)
-
-        print(f"Saved {stereo_path} (2ch raw)")
-        print("\n=== Dual-Mic Verification Report ===")
-        print(f"  Mic L (GND):  peak={l_pk:.4f}  rms={l_rms:.5f}")
-        print(f"  Mic R (3V3):  peak={r_pk:.4f}  rms={r_rms:.5f}")
-        print(f"  L-R diff rms: {diff_rms:.5f}")
-        print(f"  L/R corr:     {corr:+.3f}")
-        if l_pk < 1e-4 and r_pk < 1e-4:
-            print("  [WARN] Both mics appear silent (check 3V3, GND, SCK=4, WS=5, SD=6).")
-        elif l_pk < 1e-4:
-            print("  [WARN] Mic L (GND) is silent — check Mic 1 wiring (VDD=3V3, L/R=GND, SD=6).")
-        elif r_pk < 1e-4:
-            print("  [WARN] Mic R (3V3) is silent — check Mic 2 L/R is tied to 3V3 (not GND) and SD/SCK/WS connections.")
-        elif diff_rms < 1e-5:
-            print("  [WARN] Mic L and Mic R are nearly identical — check that one mic has L/R=GND and the other has L/R=3V3.")
-        else:
-            print("  [OK] Both INMP441 mics are active and independent!")
-            if corr < -0.25:
-                print("  [NOTE] Mics have inverted polarity (corr < 0); 'sum' mode auto-flips R so speech adds instead of cancelling.")
+    audio = np.concatenate(blocks)
+    with wave.open("test_mic.wav", "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+    print(f"\nSaved test_mic.wav | {len(audio)/SR:.1f}s | peak {np.abs(audio).max():.3f} | lost/resync {mic.bad}")

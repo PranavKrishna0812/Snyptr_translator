@@ -116,22 +116,47 @@ def asr(rec, audio):
     r = s.result
     return r.text.strip(), (getattr(r, "lang", "") or "")
 
-def load_mt():
+def asr_detailed(rec, audio):
+    s = rec.create_stream()
+    s.accept_waveform(SR, audio)
+    rec.decode_stream(s)
+    r = s.result
+    return (
+        r.text.strip(),
+        (getattr(r, "lang", "") or ""),
+        (getattr(r, "event", "") or ""),
+        (getattr(r, "emotion", "") or ""),
+    )
+
+def load_mt(device="cpu", compute_type="int8", intra_threads=4):
     import ctranslate2
     from transformers import AutoTokenizer
-    tr = ctranslate2.Translator(NLLB_DIR, device="cpu")
+    try:
+        tr = ctranslate2.Translator(
+            NLLB_DIR,
+            device=device,
+            compute_type=compute_type,
+            intra_threads=intra_threads,
+        )
+    except (ValueError, RuntimeError):
+        tr = ctranslate2.Translator(NLLB_DIR, device=device, intra_threads=intra_threads)
     tok = AutoTokenizer.from_pretrained(NLLB_TOKENIZER, src_lang="zho_Hans")
     return tr, tok
 
-def translate(mt, text, tgt):
+def translate(mt, text, tgt, beam_size=1, max_decoding_length=96):
     tr, tok = mt
     src = tok.convert_ids_to_tokens(tok.encode(text))
-    out = tr.translate_batch([src], target_prefix=[[tgt]])
+    out = tr.translate_batch(
+        [src],
+        target_prefix=[[tgt]],
+        beam_size=beam_size,
+        max_decoding_length=max_decoding_length,
+    )
     return tok.decode(tok.convert_tokens_to_ids(out[0].hypotheses[0][1:]))
 
 def is_chinese(text, lang):
     l = lang.strip("<|>").lower()
-    return bool(re.search(r"[\u4e00-\u9fff]", text)) and l in ("", "zh", "yue")
+    return bool(re.search(r"[\u4e00-\u9fff]", text)) and l in ("", "zh", "yue", "minnan", "wuyu", "dialect")
 
 # ---------- Display ----------
 def render(history, partial, status, info):
