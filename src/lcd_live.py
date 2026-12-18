@@ -1,5 +1,8 @@
-import argparse, textwrap, queue, time
+import argparse, os, textwrap, queue, time
 from collections import deque
+
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 import numpy as np
 import sounddevice as sd
 from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
@@ -26,6 +29,8 @@ def asr(rec, audio):
     return s.result.text.strip()
 
 def load_mt():
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
     import ctranslate2
     from transformers import AutoTokenizer
     tr = ctranslate2.Translator(NLLB_DIR, device="cpu")

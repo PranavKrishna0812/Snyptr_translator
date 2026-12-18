@@ -1,5 +1,8 @@
-import argparse, re, textwrap, queue, unicodedata
+import argparse, os, re, textwrap, queue, unicodedata
 from collections import deque
+
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 import numpy as np
 import sounddevice as sd
 from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
@@ -129,6 +132,8 @@ def asr_detailed(rec, audio):
     )
 
 def load_mt(device="cpu", compute_type="int8", intra_threads=4):
+    os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
     import ctranslate2
     from transformers import AutoTokenizer
     try:
@@ -140,6 +145,7 @@ def load_mt(device="cpu", compute_type="int8", intra_threads=4):
         )
     except (ValueError, RuntimeError):
         tr = ctranslate2.Translator(NLLB_DIR, device=device, intra_threads=intra_threads)
+    # Keep default SentencePiece behavior; fix_mistral_regex=True corrupts NllbTokenizer tokens.
     tok = AutoTokenizer.from_pretrained(NLLB_TOKENIZER, src_lang="zho_Hans")
     return tr, tok
 

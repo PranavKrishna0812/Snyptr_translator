@@ -1,5 +1,8 @@
 import argparse, os, queue, re, textwrap, threading, time
 from collections import deque
+
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 import numpy as np
 
 from esp32_mic import open_mic, SR, SAMPLES, WIFI_PORT

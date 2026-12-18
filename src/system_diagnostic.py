@@ -12,6 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
+
 # Ensure src/ is importable regardless of where python is invoked from
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
