@@ -4,10 +4,7 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-try:
-    from dialect_normalizer import post_process_tactical_hindi
-except ImportError:
-    from src.dialect_normalizer import post_process_tactical_hindi
+from dialect_normalizer import post_process_tactical_hindi
 
 TACTICAL_PHRASES = {
     "वास्तविक नियंत्रण रेखा": "LAC",
@@ -70,7 +67,6 @@ LEXICON = {
     "गश्त": "gasht",
     "सैनिक": "sainik", "सीमा": "seema", "आगे": "aage", "पीछे": "peeche",
     "रुको": "ruko", "जाओ": "jao", "आओ": "aao", "सुनो": "suno", "देखो": "dekho",
-    "खतरा": "khatra", "बंकर": "bunker", "ड्रोन": "drone",
 }
 
 CONSONANTS = {
@@ -295,13 +291,6 @@ def to_roman_hindi(text: str) -> str:
 
 def hinglish(hindi: str, source_chinese: str = "") -> str:
     """Convert Devanagari Hindi to uppercase tactical Hinglish with phrase & NMT post-fixes."""
-    return to_tactical_hinglish(hindi, source_chinese=source_chinese, uppercase=True)
-
-
-def to_tactical_hinglish(
-    hindi: str, source_chinese: str = "", uppercase: bool = True
-) -> str:
-    """Convert Devanagari Hindi to military-clear Hinglish with optional casing."""
     text = unicodedata.normalize("NFC", hindi or "").strip()
     if not text:
         return ""
@@ -318,5 +307,4 @@ def to_tactical_hinglish(
         roman = roman.replace(token, repl)
 
     roman = post_process_tactical_hindi(roman, source_chinese=source_chinese)
-    clean = re.sub(r"\s{2,}", " ", roman).strip()
-    return clean.upper() if uppercase else clean
+    return re.sub(r"\s{2,}", " ", roman).strip().upper()

@@ -1,127 +1,145 @@
-# Snyptr Translator — Unified Edge Speech-to-Hinglish System (ESP32-S3 / Jetson Orin Nano 8GB / PC)
+# Snyptr Translator — Real-time Speech Translator (ESP32-S3 Wi-Fi UDP / USB / PC Mic)
 
-Offline, low-latency real-time speech recognition and translation system (**Chinese Mandarin / Cantonese / 22 Dialects + Tibetan (`bo`) + English → Hinglish or English**), unified from `Chinese2Hinglish` and `mandarin-to-romanized-hindi-STT-model` (including the `jetson/qwen3-asr` border pipeline), streaming line-by-line onto an **ESP32-S3 16×2 character LCD (`1602A`)** over **Wi-Fi UDP** (or USB Serial / local mic).
-
-See [JETSON_DEPLOY.md](JETSON_DEPLOY.md) for the dedicated **Jetson Orin Nano Super 8GB** memory budget, CUDA wheels, and air-gapped hardening guide.
+Offline, low-latency real-time speech transcription (**SenseVoice `int8`**) and machine translation (**Meta NLLB-200-distilled-600M `int8`** via CTranslate2), built to translate **spoken Chinese (or English) → Hinglish (Romanized Hindi) or English** and stream the result continuously line-by-line onto a **16×2 character LCD (`1602A`)** connected to an **ESP32-S3** over **Wi-Fi UDP** (or USB Serial).
 
 ---
 
-## Unified Architecture & Larger-Dataset Models
+## 1. Python Setup
 
-| Stage | Model / Engine | Source & Notes |
-| :--- | :--- | :--- |
-| **Audio Cleanup** | `DualMicBeamformer` + `80/120 Hz` HPF + `DPDFNet4` + `Silero VAD` | Supports both 1-mic mono and `'S2'` dual-mic stereo ESP32-S3 pods (`sum`, `cardioid`, `nlms`, `left`, `right`) |
-| **Language Routing** | `Whisper-tiny LID` / `VoxLingua107 ONNX` | Optional pre-ASR router; `VoxLingua107` filters non-border langs and routes Tibetan (`bo`) with Whisper rescue for Cantonese |
-| **ASR (Edge Default)** | **`SenseVoiceSmall INT8`** (`239 MB`) | Ultra-fast single/3-stream batch decoding (`sherpa-onnx`) + `<\|bgm\|>/<\|cough\|>` noise event filtering |
-| **ASR (Jetson 22-Dialect)** | **`Qwen3-ASR-0.6B INT8`** (`983 MB` ONNX, optional) | `sherpa-onnx` ONNX INT8 with border hotwords (`哨所`, `实控线`, `铁丝网`, etc.); fits cleanly in Jetson 8 GB alongside MT |
-| **ASR (Heavy 18-Dialect)** | **`ASLP-lab/CN-MultiDialect-ASR`** (`1.7B`, optional `4.7 GB`) | Auto-selected on `>=5 GB` free CUDA (headless Jetson with `--mt ct2`) or `--asr multidialect` / `--asr hybrid` |
-| **ASR (Tibetan Fallback)** | **`openpecha/op-whisper_small-ft-v2`** (`CTranslate2 INT8`) | Optional `--tibetan` / `--src bo` decoder with `pyewts` Wylie→Unicode + Tibetan Unicode gate |
-| **Context & Dialects** | `ClauseContextMerger` (`<1 ms`) + `DialectNormalizer` + optional `Qwen2.5-0.5B` | Merges dangling mid-sentence pauses + normalizes Sichuan/Henan/Northwestern dialects & homophones (`稍所`/`稍作` → `哨所`) |
-| **Translation (`--mt ct2`)** | **`opus-mt-zh-en-snyptr`** (`FP16`, `155 MB`) + **`NLLB-200 LoRA-v2`** (`INT8`, `623 MB`) | Fine-tuned Marian pivot + LoRA NLLB with batched multi-sentence splitting and Tibetan `bod_Tibt` support |
-| **Translation (`--mt hymt3`)** | **`tencent/Hy-MT3-1.8B-Q4_K_M.gguf`** (`1.35 GB`, optional) | Direct `ZH`/`YUE`/`BO`/`EN → Hindi` via `llama.cpp` CUDA (`hunyuan-dense`) with tactical glossary & RAM-only context |
-| **Hinglish & OpSec** | `hinglish_tr.py` + `security_offline.py` | Ohala schwa deletion, tactical LAC overrides (`CHOWKI`, `KANTEDAR TAAR`), `--airgap`, SHA-256 manifest, optional HMAC-SHA256 |
+Install dependencies from the repository root:
 
----
-
-## 1. Setup
-
-### Standard PC / Laptop
 ```powershell
-python -m pip install -r requirements.txt
-# Optional for DirectML 2-speaker MossFormer2 GPU acceleration on Windows:
-# python -m pip install onnxruntime-directml
+python -m pip install numpy sounddevice pyserial sherpa-onnx onnxruntime-directml ctranslate2 transformers sentencepiece
 ```
 
-### NVIDIA Jetson Orin Nano Super 8GB (JetPack 6)
-1. Install JetPack-matched `torch`, `onnxruntime-gpu`, and CUDA-enabled `ctranslate2`.
-2. Install remaining dependencies (and `qwen-asr` if using `--asr multidialect` / `hybrid`):
-   ```bash
-   pip install -r requirements-gpu.txt
-   ```
-3. *(Recommended for 8 GB unified RAM)* Disable GNOME desktop (`sudo systemctl set-default multi-user.target`), enable 4 GB zram, set `MAXN` clocks (`sudo nvpmodel -m 0 && sudo jetson_clocks`), and keep `--context-engine` off (default).
+*(Note: `onnxruntime-directml` enables GPU-accelerated 2-speaker speech separation on Windows GPUs. `torch` is only required once when running `ct2-transformers-converter` to build the CTranslate2 model.)*
 
 ---
 
-## 2. Download & Build Unified Offline Models
+## 2. Download & Prepare Model Files
 
-Run from the repository root:
+`/models/` is excluded from Git due to file size (~850 MB total). Run from the repository root:
 
+### SenseVoice `int8` ASR (`models/sensevoice/`)
 ```powershell
-# Core unified stack (~1.1 GB: Silero VAD, DPDFNet4, SenseVoice INT8, Whisper-tiny LID,
-# fine-tuned Marian opus-mt-zh-en-snyptr CT2, and LoRA-v2 merged NLLB-200 CT2 INT8):
-python download_models.py
-
-# Include MossFormer2 2-speaker GPU separator (~223 MB):
-python download_models.py --with-separator
-
-# Optional JetPack/Jetson Dialect, Tibetan, and Hy-MT3 tiers:
-python download_models.py --with-qwen3-asr         # Qwen3-ASR-0.6B INT8 (~879 MB tar.bz2, 22 dialects)
-python download_models.py --with-multidialect-asr  # CN-MultiDialect-ASR 1.7B (~4.7 GB, headless Jetson >=5 GB CUDA)
-python download_models.py --with-hymt3 --with-tibetan --with-voxlingua
-python download_models.py --jetson-qwen3-bundle     # Qwen3-0.6B + Hy-MT3 + Tibetan CT2 + VoxLingua107 + manifest.json
-
-# (Optional) Add Qwen2.5-0.5B context engine (~950 MB) or full NLLB v3 Tibetan/Border (~2.5 GB):
-python download_models.py --with-qwen
-python download_models.py --with-nllb-v3
+New-Item -ItemType Directory -Force -Path models\sensevoice | Out-Null
+curl.exe -L -o sensevoice.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+tar.exe -xjf sensevoice.tar.bz2
+Move-Item -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\model.int8.onnx models\sensevoice\
+Move-Item -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17\tokens.txt models\sensevoice\
+Remove-Item -Recurse -Force sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17, sensevoice.tar.bz2
 ```
 
-You can also rebuild or customize just the fine-tuned CTranslate2 models anytime via:
+### NLLB-200-distilled-600M `int8` + Tokenizer (`models/nllb-ct2/`)
 ```powershell
-python scripts/merge_lora_nllb.py --all
+ct2-transformers-converter --model facebook/nllb-200-distilled-600M --quantization int8 --output_dir models/nllb-ct2 --force
+python -c "from transformers import AutoTokenizer; AutoTokenizer.from_pretrained('facebook/nllb-200-distilled-600M').save_pretrained('models/nllb-ct2')"
+```
+
+### Speech Noise Cancellation (`models/denoiser/dpdfnet4.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\denoiser | Out-Null
+curl.exe -L -o models\denoiser\dpdfnet4.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet4.onnx
+```
+
+### Neural Voice Activity Detection (`models/vad/silero_vad.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\vad | Out-Null
+curl.exe -L -o models\vad\silero_vad.onnx https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+```
+
+### GPU 2-Speaker Speech Separation (`models/separator/mossformer2_ss_16k.onnx`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\separator | Out-Null
+curl.exe -L -o models\separator\mossformer2_ss_16k.onnx https://huggingface.co/LaToucheCarre/LaToucheCarre-Reunions-Separation-MossFormer2-SS-16K-FP32-ONNX/resolve/main/latouchecarre-mossformer2-ss-16k-fp32.onnx
+```
+
+### Pre-ASR Spoken Language ID Gate (`models/lid/`)
+```powershell
+New-Item -ItemType Directory -Force -Path models\lid | Out-Null
+curl.exe -L -o whisper-tiny.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.tar.bz2
+tar.exe -xjf whisper-tiny.tar.bz2
+Move-Item -Force sherpa-onnx-whisper-tiny\tiny-encoder.int8.onnx models\lid\
+Move-Item -Force sherpa-onnx-whisper-tiny\tiny-decoder.int8.onnx models\lid\
+Remove-Item -Recurse -Force sherpa-onnx-whisper-tiny, whisper-tiny.tar.bz2
 ```
 
 ---
 
-## 3. Running the Unified System
+## 3. ESP32-S3 Hardware & Firmware (`Wi-Fi UDP`)
+
+Flash [`firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino`](firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino) using Arduino IDE:
+- Install **esp32 by Espressif Systems** (compatible with both v2.x and v3.x) and select **ESP32S3 Dev Module** (`Flash Size: 8MB`, `PSRAM: Enabled`).
+- Zero external libraries required (includes a built-in PCF8574T HD44780 I2C LCD driver with automatic I2C address scan & hot-plug recovery, plus a hardware I2S DC-blocking filter).
+
+### Wiring (INMP441 / ICS-43434 + 16×2 I2C LCD)
+
+| Peripheral | Pin | ESP32-S3 Pin | Notes |
+| :--- | :--- | :--- | :--- |
+| **INMP441 Mic** | `VDD` / `GND` | `3V3` / `GND` | 3.3V only (do not connect to 5V) |
+| **INMP441 Mic** | `L/R` | `GND` | Selects Left mono channel |
+| **INMP441 Mic** | `SCK` (BCLK) | `GPIO 4` | I2S Bit Clock |
+| **INMP441 Mic** | `WS` (LRCLK) | `GPIO 5` | I2S Word Select |
+| **INMP441 Mic** | `SD` (DOUT) | `GPIO 6` | I2S Data In |
+| **16×2 I2C LCD** | `VCC` / `GND` | `5V` / `GND` | Auto-scans `0x27` / `0x3F` |
+| **16×2 I2C LCD** | `SDA` / `SCL` | `GPIO 8` / `GPIO 9` | I2C bus |
+
+By default (`WIFI_AP_MODE = 1`), the ESP32-S3 creates Wi-Fi network **`Translator-Pod`** (password: `12345678`) at **`192.168.4.1`** on UDP port **`5005`** with Wi-Fi modem sleep disabled (`2–6 ms` latency).
+
+---
+
+## 4. Running the System
 
 Always run commands from the **repository root**:
 
+### Connect to ESP32-S3 over Wi-Fi UDP
+1. Connect your laptop Wi-Fi to **`Translator-Pod`** (`12345678`).
+2. *(Optional)* Verify the 16×2 LCD link over UDP:
+   ```powershell
+   python src/esp32_mic.py --wifi 192.168.4.1 --lcd-test "16X2 LCD READY!|WIFI UDP LINK OK"
+   ```
+3. *(Optional)* Verify 5s mic streaming from the ESP32-S3 into `test_mic.wav`:
+   ```powershell
+   python src/esp32_mic.py --wifi 192.168.4.1 --seconds 5
+   ```
+4. **Launch continuous real-time speech translation (advances line-by-line on each sentence pause):**
+   ```powershell
+   # Chinese speech -> Hinglish on LCD:
+   python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish
+
+   # Both English & Chinese speech -> Hinglish on LCD:
+   python src/lcd_main.py --wifi 192.168.4.1 --src auto --out hinglish
+
+   # Continuous English speech -> English text on LCD:
+   python src/lcd_test.py --wifi 192.168.4.1 --src en --out en
+   ```
+   *(Add `--silence 0.5` for faster end-of-sentence cutoff. Real-time **DPDFNet** noise cancellation, **Silero VAD** (`--vad silero|rms`, `--max-utt 4.0`), **MossFormer2** 2-speaker GPU separation (`--sep-mode auto|always|off`, `--no-separate`, `--sep-device auto|dml|cpu`), and the **Whisper-tiny** pre-ASR Chinese-only LID gate in `--src zh` mode (`--no-lid` to disable) are enabled by default. Run `python src/system_diagnostic.py` to benchmark all stages.)*
+
+### Test Wi-Fi UDP Locally Without Hardware
+Run the simulated ESP32-S3 UDP pod in Terminal 1 and `lcd_main.py` in Terminal 2:
 ```powershell
-# Run end-to-end health, model, dialect WAV, and UDP loopback diagnostics:
-python src/system_diagnostic.py
-
-# Chinese speech -> Hinglish on ESP32-S3 LCD (auto device & ASR selection):
-python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish
-
-# Force 18-dialect CN-MultiDialect-ASR or Hybrid (SenseVoice gate + CN-MultiDialect-ASR) on Jetson 8GB:
-python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish --asr multidialect
-python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish --asr hybrid
-
-# Both English & Chinese speech -> Hinglish on LCD:
-python src/lcd_main.py --wifi 192.168.4.1 --src auto --out hinglish
-
-# Local testing without hardware (Terminal 1 + Terminal 2):
+# Terminal 1:
 python src/udp_pod_sim.py --bind 127.0.0.1 --port 5005
+
+# Terminal 2:
 python src/lcd_main.py --wifi 127.0.0.1 --src auto --out hinglish
 ```
-
-### Key CLI Flags (`src/lcd_main.py`)
-- `--asr auto|sensevoice|qwen3-0.6b|multidialect|hybrid` — Selects ASR engine (`auto` uses `CN-MultiDialect-ASR` on `>=5 GB` free CUDA when `--mt ct2`, `Qwen3-ASR-0.6B` on CUDA when staged, or `SenseVoice`).
-- `--mt auto|ct2|hymt3` — Selects translation backend (`ct2` Marian FP16 + NLLB LoRA-v2 INT8, or optional `Hy-MT3-1.8B` GGUF via `llama-cpp-python`).
-- `--src zh|en|bo|auto` / `--tibetan` / `--lid-backend whisper|voxlingua|auto` — Enables optional Tibetan (`bo`) CT2 Whisper routing and VoxLingua107 border LID.
-- `--airgap` / `--verify-manifest` / `--psk <hex>` — Locks offline env vars, verifies SHA-256 `models/manifest.json`, and signs optional companion wristband frames (`--udp-out-host`).
-- `--device auto|cuda|cpu` — Auto-uses CUDA on Jetson/NVIDIA GPUs (with automatic missing-DLL fallback to CPU).
-- `--mic-mode sum|cardioid|nlms|left|right` — Dual-mic beamformer mode when connected to a stereo `'S2'` ESP32-S3 pod (mono pods remain 100% compatible).
-- `--highpass-cutoff 80|120` / `--no-clause-merge` / `--context-engine` — Controls wind filter cutoff, `<1 ms` dangling-clause merging, and optional `Qwen2.5-0.5B` disambiguation.
 
 ---
 
 ## Included Files
 
-- `src/lcd_main.py` — Unified multi-threaded live pipeline (ESP32 UDP/Serial or host mic → 16×2 LCD)
-- `src/asr_engine.py` — Unified ASR (`SenseVoiceEngine`, `Qwen3ASROnnxEngine`, `CNMultiDialectEngine`, `Hybrid`, and `stitch_chinese_transcripts`)
-- `src/tibetan_asr.py` — Air-gapped Tibetan CT2 Whisper (`openpecha/op-whisper_small-ft-v2`) + `pyewts` Unicode decoder
-- `src/translator_engine.py` — `UnifiedTranslator` (`opus-mt-zh-en-snyptr` CT2 + LoRA `NLLB-200` CT2 + optional `HyMT3Translator` + `ClauseContextMerger`)
-- `src/security_offline.py` — `enforce_offline_env`, `verify_airgapped_bundle`, `SecureFrameAuth` (`HMAC-SHA256`), `EphemeralMemoryBuffer`
-- `src/context_engine.py` — Optional `Qwen2.5-0.5B` rolling multi-turn dialect disambiguator
-- `src/beamformer.py` — `DualMicBeamformer` (`sum`, `cardioid`, `nlms`, `left`, `right`)
-- `src/gates.py` — `highpass_hz` (`80/120 Hz`), `passes_acoustic_gate`, `check_zh_gate` (Cantonese rescue), `check_tibetan_gate`
-- `src/dialect_normalizer.py` — Regional Chinese dialect + border tactical + ASR homophone normalizer (`稍所`/`稍作` → `哨所`)
-- `src/hinglish_tr.py` — Ohala Hindi schwa deletion + tactical Hinglish transliterator
-- `src/esp32_mic.py` — Mono + `'S2'` stereo UDP/Serial mic & LCD driver
-- `src/denoiser.py`, `src/vad.py`, `src/separator.py`, `src/lid.py` — DPDFNet4, Silero VAD, MossFormer2, Whisper-tiny LID + `VoxLinguaBorderRouter`
-- `src/system_diagnostic.py`, `scripts/benchmark_jetson.py` — Full hardware/diagnostic suite & Jetson WAV benchmark harness
-- `deploy/jetson_setup_airgap.sh`, `JETSON_DEPLOY.md` — Air-gapped Jetson Orin Nano Super 8GB hardening & setup guide
-- `scripts/merge_lora_nllb.py` — Downloads & converts `nllb-dialect-lora-v2`/`v3` + `opus-mt-zh-en-snyptr` into CTranslate2
-- `test_samples/` — Clean & 2.5 m far-field Sichuanese/Henan/border tactical audio test WAVs
-- `firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino` — ESP32-S3 firmware
+- `src/lcd_main.py` — Primary continuous live translator (ESP32 Wi-Fi UDP, ESP32 USB Serial, or Laptop Mic → 16×2 LCD + terminal)
+- `src/lcd_test.py` — Continuous speech-to-LCD test CLI (defaults to `--src auto --out en`)
+- `src/denoiser.py` — Real-time streaming & offline 16 kHz speech noise cancellation wrapper (`sherpa-onnx` DPDFNet / GTCRN) + WAV benchmark CLI
+- `src/vad.py` — Neural Silero VAD wrapper (`sherpa-onnx` `VoiceActivityDetector`)
+- `src/separator.py` — GPU/DirectML 2-speaker speech separation (`MossFormer2_SS_16K` ONNX) + WAV benchmark CLI
+- `src/lid.py` — Whisper-tiny `int8` pre-ASR Spoken Language Identification gate (`sherpa-onnx`) + WAV CLI
+- `src/system_diagnostic.py` — Full end-to-end hardware, model, latency, and pipeline diagnostic suite
+- `src/esp32_mic.py` — Audio/LCD driver (`WifiMic`, `SerialMic`, `MacMic`) + mic & LCD test CLI
+- `src/hinglish_tr.py` — Hindi Devanagari → uppercase ASCII Hinglish transliterator + custom military/border lexicon
+- `src/lcd_hinglish.py` — Standalone PC-mic Chinese → Hinglish/English translator & shared ASR/MT loader
+- `src/lcd_live.py` — Live Chinese/English speech-to-text & English translator (PC mic)
+- `src/farfield_test.py` — Far-field microphone distance benchmark (`0.5m`–`3m`)
+- `src/udp_pod_sim.py` — Local ESP32-S3 UDP pod simulator for hardware-free testing
+- `firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino` — Dual-core ESP32-S3 firmware (INMP441 I2S + 16×2 I2C LCD + Wi-Fi UDP)

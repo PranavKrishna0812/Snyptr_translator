@@ -79,7 +79,7 @@ if __name__ == "__main__":
                         last_hello = time.time()
                         text = data[1:].decode("ascii", "replace")
                         draw_lcd(text)
-                        if "SYSTEM READY" not in text and "READY - SPEAK" not in text and text.strip("| "):
+                        if "SYSTEM READY" not in text and text.strip("| "):
                             t_frames += 1
                             if a.exit_after_t and t_frames >= a.exit_after_t:
                                 print("Received target LCD translation frame(s); exiting simulator.")

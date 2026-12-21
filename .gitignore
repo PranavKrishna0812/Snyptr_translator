@@ -4,8 +4,3 @@ __pycache__/
 .venv/
 venv/
 /models/
-/.cache/
-.release_cache/
-bench_*.json
-benchmark_*.json
-*.log

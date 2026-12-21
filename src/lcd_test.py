@@ -5,7 +5,6 @@ result on the next line of the 16x2 LCD and immediately continues listening for 
 """
 import argparse
 from esp32_mic import WIFI_PORT
-from beamformer import VALID_MIC_MODES
 from lcd_main import run_continuous
 from denoiser import DEFAULT_DENOISER_MODEL
 from separator import DEFAULT_SEP_MODEL
@@ -47,14 +46,6 @@ if __name__ == "__main__":
                     help="Disable Whisper-tiny pre-ASR Chinese language gate in --src zh mode")
     ap.add_argument("--lid-dir", default=DEFAULT_LID_DIR,
                     help="Directory containing Whisper-tiny int8 LID ONNX files")
-    ap.add_argument("--asr", default="auto", choices=["auto", "sensevoice", "multidialect", "hybrid"],
-                    help="ASR backend (default: auto)")
-    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
-                    help="Execution device (default: auto)")
-    ap.add_argument("--mic-mode", default="sum", choices=VALID_MIC_MODES,
-                    help="Dual-mic combining mode for stereo ESP32-S3 pods (default: sum)")
-    ap.add_argument("--mic-spacing", type=float, default=4.0,
-                    help="Mic spacing in cm for cardioid beamforming (default: 4.0)")
     a = ap.parse_args()
 
     run_continuous(
@@ -76,8 +67,4 @@ if __name__ == "__main__":
         agc=False,
         use_lid=False,
         lid_dir=a.lid_dir,
-        asr_backend=a.asr,
-        device=a.device,
-        mic_mode=a.mic_mode,
-        mic_spacing=a.mic_spacing,
     )
