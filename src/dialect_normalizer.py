@@ -68,9 +68,11 @@ DIALECT_DICTIONARY = {
     "搭好": {"std": "布置好", "meaning_hi": "taiyaar karo", "dialect": "Border Tactical Term"},
     # ASR Acoustic Homophone Corrections
     "稍所": {"std": "哨所", "meaning_hi": "chowki", "dialect": "ASR Homophone Fix"},
+    "稍作": {"std": "哨所", "meaning_hi": "chowki", "dialect": "ASR Homophone Fix"},
     "受着": {"std": "守着", "meaning_hi": "guard karna", "dialect": "ASR Homophone Fix"},
     "前腿": {"std": "向前推进", "meaning_hi": "aage badhao", "dialect": "ASR Homophone Fix"},
     "时控线": {"std": "实际控制线", "meaning_hi": "LAC", "dialect": "ASR Homophone Fix"},
+    "时空线": {"std": "实际控制线", "meaning_hi": "LAC", "dialect": "ASR Homophone Fix"},
     "世控线": {"std": "实际控制线", "meaning_hi": "LAC", "dialect": "ASR Homophone Fix"},
 }
 
@@ -105,12 +107,17 @@ def post_process_tactical_hindi(text: str, source_chinese: str = "") -> str:
     if "铁丝网" in source_chinese and "kantedar taar" not in result.lower():
         result = re.sub(r"\btaaron\b|\btaar\b", "kantedar taar", result, flags=re.IGNORECASE)
     if (
-        any(k in source_chinese for k in ("实控线", "实际控制线", "时控线", "世控线"))
+        any(k in source_chinese for k in ("实控线", "实际控制线", "时控线", "时空线", "世控线"))
         and "lac" not in result.lower()
     ):
         result = re.sub(
             r"\bniyantran rekhaa?\b|\bseema\b", "LAC", result, flags=re.IGNORECASE
         )
+    if (
+        any(k in source_chinese for k in ("哨所", "稍所"))
+        and "chowki" not in result.lower()
+    ):
+        result = re.sub(r"\bpost\b", "chowki", result, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", result).strip()
 
 

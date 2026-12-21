@@ -1,0 +1,20 @@
+# Jetson Orin Nano Super 8GB (JetPack 6) & CUDA GPU Requirements:
+# 1. Install JetPack-matched torch, onnxruntime-gpu, and CUDA sherpa-onnx first so CPU wheels don't overwrite them:
+#      pip install sherpa-onnx==2.0.4+cuda -f https://k2-fsa.github.io/sherpa/onnx/cuda.html
+# 2. For Hy-MT3-1.8B GGUF CUDA offload on Jetson, build llama-cpp-python >= 0.3.16 (for hunyuan-dense) with CUDA:
+#      CMAKE_ARGS="-DGGML_CUDA=on" pip install "llama-cpp-python>=0.3.16" --no-binary llama-cpp-python
+# 3. For optional 18-dialect CN-MultiDialect-ASR (1.7B, headless >=5 GB CUDA): install qwen-asr==0.0.6
+
+ctranslate2>=4.5.0
+transformers>=4.57.0
+safetensors>=0.4.0
+sentencepiece>=0.2.0
+huggingface-hub>=0.34.0,<1.0
+sounddevice>=0.4.6
+scipy>=1.11.0
+pyserial>=3.5
+# Optional Jetson add-ons:
+# qwen-asr==0.0.6
+# llama-cpp-python>=0.3.16
+# pyewts>=1.0.0
+# sherpa-onnx>=2.0.3

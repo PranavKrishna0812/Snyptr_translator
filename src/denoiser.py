@@ -20,7 +20,10 @@ def _missing_model_message(model_path: str) -> str:
 
 
 def _build_model_config(
-    model_path: str, num_threads: int = 2, attenuation_limit_db: float = 0.0
+    model_path: str,
+    num_threads: int = 2,
+    attenuation_limit_db: float = 0.0,
+    provider: str = "cpu",
 ):
     path = Path(model_path)
     if not path.is_file():
@@ -30,7 +33,7 @@ def _build_model_config(
         return sherpa_onnx.OfflineSpeechDenoiserModelConfig(
             gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(model=str(path)),
             num_threads=num_threads,
-            provider="cpu",
+            provider=provider,
         )
 
     return sherpa_onnx.OfflineSpeechDenoiserModelConfig(
@@ -39,17 +42,25 @@ def _build_model_config(
             attenuation_limit_db=float(attenuation_limit_db),
         ),
         num_threads=num_threads,
-        provider="cpu",
+        provider=provider,
     )
 
 
 class StreamDenoiser:
     """Real-time causal streaming speech denoiser backed by sherpa-onnx."""
 
-    def __init__(self, model_path: str = DEFAULT_DENOISER_MODEL, num_threads: int = 2):
+    def __init__(
+        self,
+        model_path: str = DEFAULT_DENOISER_MODEL,
+        num_threads: int = 2,
+        provider: str = "cpu",
+    ):
         # OnlineSpeechDenoiser requires attenuation_limit_db=0.0
         model_cfg = _build_model_config(
-            model_path, num_threads=num_threads, attenuation_limit_db=0.0
+            model_path,
+            num_threads=num_threads,
+            attenuation_limit_db=0.0,
+            provider=provider,
         )
         cfg = sherpa_onnx.OnlineSpeechDenoiserConfig(model=model_cfg)
         self._denoiser = sherpa_onnx.OnlineSpeechDenoiser(cfg)
@@ -88,11 +99,13 @@ class OfflineDenoiser:
         model_path: str = DEFAULT_DENOISER_MODEL,
         num_threads: int = 2,
         attenuation_limit_db: float = 0.0,
+        provider: str = "cpu",
     ):
         model_cfg = _build_model_config(
             model_path,
             num_threads=num_threads,
             attenuation_limit_db=attenuation_limit_db,
+            provider=provider,
         )
         cfg = sherpa_onnx.OfflineSpeechDenoiserConfig(model=model_cfg)
         self._denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)

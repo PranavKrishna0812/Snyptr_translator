@@ -64,8 +64,16 @@ class SileroVAD:
             self._vad.accept_waveform(arr)
         return self._drain_segments()
 
+    def accept_waveform(self, chunk: np.ndarray) -> list[np.ndarray]:
+        """Compatibility alias for accept() returning completed speech segments."""
+        return self.accept(chunk)
+
     def flush(self) -> list[np.ndarray]:
         self._vad.flush()
+        return self._drain_segments()
+
+    def pop_segments(self) -> list[np.ndarray]:
+        """Drain any buffered speech segments currently ready from VAD."""
         return self._drain_segments()
 
     def reset(self) -> None:
