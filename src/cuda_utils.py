@@ -49,9 +49,9 @@ def _has_cublas_library() -> bool:
     import ctypes
 
     if sys.platform.startswith("win"):
-        candidates = ("cublas64_12.dll", "cublas64_11.dll")
+        candidates = ("cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll")
     else:
-        candidates = ("libcublas.so.12", "libcublas.so.11", "libcublas.so")
+        candidates = ("libcublas.so.13", "libcublas.so.12", "libcublas.so.11", "libcublas.so")
 
     for name in candidates:
         try:

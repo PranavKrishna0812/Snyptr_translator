@@ -6,6 +6,7 @@ os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 import numpy as np
 import sounddevice as sd
 from denoiser import DEFAULT_DENOISER_MODEL, load_stream_denoiser
+from cuda_utils import resolve_ct2_config, resolve_sherpa_provider
 
 SENSEVOICE_MODEL  = "models/sensevoice/model.int8.onnx"
 SENSEVOICE_TOKENS = "models/sensevoice/tokens.txt"
@@ -106,11 +107,12 @@ def hinglish(hindi):
     return " ".join(words).upper()
 
 # ---------- Models ----------
-def load_asr(num_threads=4):
+def load_asr(num_threads=4, provider="auto"):
     import sherpa_onnx
+    prov = resolve_sherpa_provider(provider, probe_model=SENSEVOICE_MODEL)
     return sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=SENSEVOICE_MODEL, tokens=SENSEVOICE_TOKENS,
-        num_threads=num_threads, use_itn=True, language="auto")
+        num_threads=num_threads, use_itn=True, language="auto", provider=prov)
 
 def asr(rec, audio):
     s = rec.create_stream()
@@ -131,20 +133,21 @@ def asr_detailed(rec, audio):
         (getattr(r, "emotion", "") or ""),
     )
 
-def load_mt(device="cpu", compute_type="int8", intra_threads=4):
+def load_mt(device="auto", compute_type="auto", intra_threads=4):
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
     import ctranslate2
     from transformers import AutoTokenizer
+    dev, ctype = resolve_ct2_config(device, compute_type)
     try:
         tr = ctranslate2.Translator(
             NLLB_DIR,
-            device=device,
-            compute_type=compute_type,
+            device=dev,
+            compute_type=ctype,
             intra_threads=intra_threads,
         )
     except (ValueError, RuntimeError):
-        tr = ctranslate2.Translator(NLLB_DIR, device=device, intra_threads=intra_threads)
+        tr = ctranslate2.Translator(NLLB_DIR, device=dev, intra_threads=intra_threads)
     # Keep default SentencePiece behavior; fix_mistral_regex=True corrupts NllbTokenizer tokens.
     tok = AutoTokenizer.from_pretrained(NLLB_TOKENIZER, src_lang="zho_Hans")
     return tr, tok

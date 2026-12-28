@@ -1,0 +1,39 @@
+{
+  "base_model": "facebook/nllb-200-distilled-600M",
+  "best_step": 2000,
+  "best_val_loss": 1.5356,
+  "best_val_chrf": 47.56,
+  "elapsed_sec": 765.4,
+  "history": [
+    {
+      "step": 0,
+      "val_loss": 2.8222,
+      "val_chrF": 44.97
+    },
+    {
+      "step": 400,
+      "val_loss": 2.0943,
+      "val_chrF": 45.93
+    },
+    {
+      "step": 800,
+      "val_loss": 1.6013,
+      "val_chrF": 46.79
+    },
+    {
+      "step": 1200,
+      "val_loss": 1.547,
+      "val_chrF": 48.43
+    },
+    {
+      "step": 1600,
+      "val_loss": 1.5385,
+      "val_chrF": 47.58
+    },
+    {
+      "step": 2000,
+      "val_loss": 1.5356,
+      "val_chrF": 47.56
+    }
+  ]
+}

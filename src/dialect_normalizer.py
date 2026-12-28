@@ -103,7 +103,12 @@ def post_process_tactical_hindi(text: str, source_chinese: str = "") -> str:
         result = pattern.sub(repl, result)
 
     if "铁丝网" in source_chinese and "kantedar taar" not in result.lower():
-        result = re.sub(r"\btaaron\b|\btaar\b", "kantedar taar", result, flags=re.IGNORECASE)
+        result = re.sub(
+            r"\blohe ke taar jaal\b|\btaar jaal\b|\btaaron\b|\btaar\b",
+            "kantedar taar",
+            result,
+            flags=re.IGNORECASE,
+        )
     if (
         any(k in source_chinese for k in ("实控线", "实际控制线", "时控线", "世控线"))
         and "lac" not in result.lower()

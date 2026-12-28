@@ -107,17 +107,25 @@ NVCC_OUT="$(nvcc --version | tail -n 1)"
 echo "[INFO] CUDA compiler: ${NVCC_OUT}"
 
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+IS_CUDA13=0
 case "${CUDA_VER}" in
-    12.6*) CU_TAG="cu126" ;;
-    12.2*) CU_TAG="cu122" ;;
-    12.8*) CU_TAG="cu128" ;;
+    13.*)
+        IS_CUDA13=1
+        JETSON_PIP_INDEX=""
+        echo "[INFO] Detected CUDA ${CUDA_VER} (JetPack 7.x); using PyPI onnxruntime-gpu."
+        ;;
+    12.6*) CU_TAG="cu126"; JETSON_PIP_INDEX="https://pypi.jetson-ai-lab.io/jp6/${CU_TAG}" ;;
+    12.2*) CU_TAG="cu122"; JETSON_PIP_INDEX="https://pypi.jetson-ai-lab.io/jp6/${CU_TAG}" ;;
+    12.8*) CU_TAG="cu128"; JETSON_PIP_INDEX="https://pypi.jetson-ai-lab.io/jp6/${CU_TAG}" ;;
     *)
         echo "[WARN] Unrecognized CUDA version '${CUDA_VER:-unknown}'; defaulting Jetson AI Lab index to jp6/cu126."
         CU_TAG="cu126"
+        JETSON_PIP_INDEX="https://pypi.jetson-ai-lab.io/jp6/${CU_TAG}"
         ;;
 esac
-JETSON_PIP_INDEX="https://pypi.jetson-ai-lab.io/jp6/${CU_TAG}"
-echo "[INFO] Using Jetson AI Lab wheel index: ${JETSON_PIP_INDEX}"
+if [ -n "${JETSON_PIP_INDEX}" ]; then
+    echo "[INFO] Using Jetson AI Lab wheel index: ${JETSON_PIP_INDEX}"
+fi
 
 # 2. Optional max-performance power mode and clocks
 if [ "${MAX_PERF}" -eq 1 ]; then
@@ -156,19 +164,30 @@ source "${VENV_DIR}/bin/activate"
 echo "[INFO] Active Python: $(command -v python3) ($(python3 --version))"
 
 python3 -m pip install --upgrade pip wheel setuptools
-echo "[INFO] Installing base Python dependencies (pinning numpy<2.0 for JetPack 6 ONNX Runtime GPU)..."
+if [ "${IS_CUDA13}" -eq 1 ]; then
+    echo "[INFO] Installing base Python dependencies (CUDA 13 / JetPack 7)..."
+    NUMPY_SPEC="numpy"
+else
+    echo "[INFO] Installing base Python dependencies (pinning numpy<2.0 for JetPack 6 ONNX Runtime GPU)..."
+    NUMPY_SPEC="numpy<2.0"
+fi
 python3 -m pip install \
-    "numpy<2.0" \
+    "${NUMPY_SPEC}" \
     sounddevice \
     pyserial \
     transformers \
     sentencepiece \
     huggingface_hub
 
-# 5. Install ONNX Runtime GPU for JetPack 6
-echo "[INFO] Installing onnxruntime-gpu from ${JETSON_PIP_INDEX}..."
+# 5. Install ONNX Runtime GPU
 python3 -m pip uninstall -y onnxruntime >/dev/null 2>&1 || true
-python3 -m pip install --extra-index-url "${JETSON_PIP_INDEX}" onnxruntime-gpu
+if [ "${IS_CUDA13}" -eq 1 ]; then
+    echo "[INFO] Installing onnxruntime-gpu from PyPI (CUDA 13 aarch64)..."
+    python3 -m pip install onnxruntime-gpu
+else
+    echo "[INFO] Installing onnxruntime-gpu from ${JETSON_PIP_INDEX}..."
+    python3 -m pip install --extra-index-url "${JETSON_PIP_INDEX}" onnxruntime-gpu
+fi
 python3 -c "import onnxruntime as ort; p=ort.get_available_providers(); print('[INFO] ORT providers:', p); assert 'CUDAExecutionProvider' in p, 'CUDAExecutionProvider missing!'"
 
 mkdir -p "${BUILD_DIR}"
@@ -207,23 +226,59 @@ else
     popd >/dev/null
 fi
 
-# 7. Build sherpa-onnx with CUDA GPU support for Jetson JetPack 6 if not already CUDA-enabled
+# 7. Build sherpa-onnx with CUDA GPU support if not already CUDA-enabled
 if [ "${SKIP_SHERPA}" -eq 1 ]; then
     echo "[INFO] Skipping sherpa-onnx CUDA build (--skip-sherpa-build)."
 elif (cd "${REPO_ROOT}" && python3 -c "import sys; sys.path.insert(0, 'src'); from cuda_utils import cuda_available_sherpa; raise SystemExit(0 if cuda_available_sherpa() else 1)") >/dev/null 2>&1; then
     echo "[SKIP] sherpa-onnx already supports provider='cuda' without CPU fallback."
 else
-    echo "[INFO] Building sherpa-onnx with CUDA GPU support (ORT=${ORT_VER})..."
-    python3 -m pip install pybind11 cmake
+    python3 -m pip install pybind11 cmake wheel
     SHERPA_SRC="${BUILD_DIR}/sherpa-onnx"
     if [ ! -d "${SHERPA_SRC}" ]; then
         git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git "${SHERPA_SRC}"
     fi
-    python3 -m pip uninstall -y sherpa-onnx >/dev/null 2>&1 || true
-    pushd "${SHERPA_SRC}" >/dev/null
-    SHERPA_ONNX_CMAKE_ARGS="-DSHERPA_ONNX_ENABLE_GPU=ON -DSHERPA_ONNX_LINUX_ARM64_GPU_ONNXRUNTIME_VERSION=${ORT_VER}" \
-        python3 -m pip install --no-build-isolation --verbose .
-    popd >/dev/null
+    python3 -m pip uninstall -y sherpa-onnx sherpa-onnx-core >/dev/null 2>&1 || true
+    if [ "${IS_CUDA13}" -eq 1 ]; then
+        INSTALLED_ORT_VER="$(python3 -c 'import onnxruntime as ort; print(ort.__version__)')"
+        echo "[INFO] Building sherpa-onnx against installed onnxruntime-gpu ${INSTALLED_ORT_VER} (CUDA 13)..."
+        ORT_STAGE="${BUILD_DIR}/ort_${INSTALLED_ORT_VER}"
+        ORT_TGZ="${BUILD_DIR}/ort_${INSTALLED_ORT_VER}.tgz"
+        mkdir -p "${ORT_STAGE}/lib" "${ORT_STAGE}/include"
+        if [ ! -f "${ORT_STAGE}/include/onnxruntime_cxx_api.h" ]; then
+            curl -fL --retry 3 -o "${ORT_TGZ}" \
+                "https://github.com/microsoft/onnxruntime/releases/download/v${INSTALLED_ORT_VER}/onnxruntime-linux-aarch64-${INSTALLED_ORT_VER}.tgz"
+            tar -xzf "${ORT_TGZ}" --strip-components=2 -C "${ORT_STAGE}/include" \
+                "onnxruntime-linux-aarch64-${INSTALLED_ORT_VER}/include"
+            rm -f "${ORT_TGZ}"
+        fi
+        ORT_CAPI="$(python3 -c 'import onnxruntime, pathlib; print(pathlib.Path(onnxruntime.__file__).parent / "capi")')"
+        cp -f "${ORT_CAPI}/libonnxruntime.so.${INSTALLED_ORT_VER}" "${ORT_STAGE}/lib/"
+        cp -f "${ORT_CAPI}/libonnxruntime_providers_cuda.so" "${ORT_STAGE}/lib/"
+        cp -f "${ORT_CAPI}/libonnxruntime_providers_shared.so" "${ORT_STAGE}/lib/"
+        ln -sf "libonnxruntime.so.${INSTALLED_ORT_VER}" "${ORT_STAGE}/lib/libonnxruntime.so"
+        ln -sf "libonnxruntime.so.${INSTALLED_ORT_VER}" "${ORT_STAGE}/lib/libonnxruntime.so.1"
+        MEM_AVAIL="$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)"
+        SHERPA_JOBS=1
+        if [ "${MEM_AVAIL}" -ge 1500 ]; then
+            SHERPA_JOBS=2
+        fi
+        pushd "${SHERPA_SRC}" >/dev/null
+        SHERPA_ONNXRUNTIME_INCLUDE_DIR="${ORT_STAGE}/include" \
+        SHERPA_ONNXRUNTIME_LIB_DIR="${ORT_STAGE}/lib" \
+        SHERPA_ONNX_CMAKE_ARGS="-G Ninja -DSHERPA_ONNX_ENABLE_GPU=ON -DCMAKE_BUILD_TYPE=Release" \
+        SHERPA_ONNX_MAKE_ARGS="-j${SHERPA_JOBS}" \
+            python3 -m pip install --no-build-isolation --no-deps --verbose .
+        popd >/dev/null
+        SHERPA_LIB_DIR="$(python3 -c 'import sherpa_onnx, pathlib; print(pathlib.Path(sherpa_onnx.__file__).parent / "lib")')"
+        ln -sf "libonnxruntime.so.${INSTALLED_ORT_VER}" "${SHERPA_LIB_DIR}/libonnxruntime.so.1"
+        ln -sf "libonnxruntime.so.${INSTALLED_ORT_VER}" "${SHERPA_LIB_DIR}/libonnxruntime.so"
+    else
+        echo "[INFO] Building sherpa-onnx with CUDA GPU support (ORT=${ORT_VER})..."
+        pushd "${SHERPA_SRC}" >/dev/null
+        SHERPA_ONNX_CMAKE_ARGS="-DSHERPA_ONNX_ENABLE_GPU=ON -DSHERPA_ONNX_LINUX_ARM64_GPU_ONNXRUNTIME_VERSION=${ORT_VER}" \
+            python3 -m pip install --no-build-isolation --verbose .
+        popd >/dev/null
+    fi
 fi
 
 # 8. Verify CUDA stack

@@ -240,9 +240,9 @@ def main() -> int:
             failures.append(
                 f"MossFormer2 2-speaker mixture check failed (finite={finite_ok}, kept={len(kept)})"
             )
-        elif sep.device_tag != "dml":
-            warnings.append(f"MossFormer2 running on CPU ({sep.provider}) instead of DirectML GPU")
-            print("  [WARN] Running on CPU rather than DirectML GPU")
+        elif sep.device_tag not in ("cuda", "dml"):
+            warnings.append(f"MossFormer2 running on CPU ({sep.provider}) instead of GPU (CUDA/DirectML)")
+            print("  [WARN] Running on CPU rather than GPU (CUDA/DirectML)")
         elif rtf_4s >= 1.0:
             warnings.append(f"MossFormer2 4.0s RTF >= 1.0 ({rtf_4s:.3f})")
             print("  [WARN] Separation slower than real-time")

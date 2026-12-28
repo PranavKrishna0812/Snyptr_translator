@@ -20,6 +20,7 @@ from gates import (
 from vad import DEFAULT_VAD_MODEL, load_frame_vad
 from separator import DEFAULT_SEP_MODEL, load_separator
 from lid import DEFAULT_LID_DIR, load_lid
+from cuda_utils import resolve_ct2_config, resolve_sherpa_provider
 
 BPS = SR / SAMPLES          # 31.25 blocks per second (32 ms per block)
 
@@ -235,18 +236,21 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                    agc=False, use_lid=False, lid_dir=DEFAULT_LID_DIR,
                    beam_size=2, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0,
                    overlap_sec=0.16, asr_threads=0, mt_threads=0, always_denoise=False,
-                   pivot_zh=True):
+                   pivot_zh=True, device="auto"):
     print("Loading models...")
     cores = os.cpu_count() or 4
     eff_asr_threads = asr_threads if asr_threads > 0 else (2 if cores <= 6 else 4)
     eff_mt_threads = mt_threads if mt_threads > 0 else (3 if cores <= 6 else 4)
+    eff_sep_device = sep_device if sep_device != "auto" else device
 
-    rec = load_asr(num_threads=eff_asr_threads)
+    eff_asr_prov = resolve_sherpa_provider(device, probe_model="models/sensevoice/model.int8.onnx")
+    rec = load_asr(num_threads=eff_asr_threads, provider=device)
     normalizer = DialectNormalizer()
-    denoiser = load_offline_denoiser(denoise_model, enabled=denoise, num_threads=1)
+    denoiser_prov = "cpu" if device == "auto" else device
+    denoiser = load_offline_denoiser(denoise_model, enabled=denoise, num_threads=2, provider=denoiser_prov)
     frame_vad = load_frame_vad(vad_model, enabled=(vad_mode == "silero"))
-    separator = load_separator(sep_model, enabled=(sep_mode != "off"), device=sep_device)
-    lid = load_lid(lid_dir, enabled=(use_lid and src_mode == "zh"), num_threads=eff_asr_threads)
+    separator = load_separator(sep_model, enabled=(sep_mode != "off"), device=eff_sep_device)
+    lid = load_lid(lid_dir, enabled=(use_lid and src_mode == "zh"), num_threads=eff_asr_threads, provider=device)
     agc_ctrl = StreamingAGC() if agc else None
     agc_tag = "AGC:ON" if agc_ctrl is not None else "AGC:OFF"
     nr_tag = f"NR:{denoiser.name}({'all' if always_denoise else 'auto'})" if denoiser else "NR:OFF"
@@ -260,7 +264,15 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     lid_tag = " | LID:whisper" if lid is not None else ""
     pipe_tag = f"{agc_tag} | {nr_tag} | {vad_tag} | {sep_tag}{lid_tag}"
     need_mt = not (src_mode == "en" and out_mode == "en")
-    mt = load_mt(intra_threads=eff_mt_threads) if need_mt else None
+    if need_mt:
+        mt_dev, mt_ctype = resolve_ct2_config(device, "auto")
+        mt = load_mt(device=device, intra_threads=eff_mt_threads)
+        mt_summary = f"{mt_dev}({mt_ctype})"
+    else:
+        mt = None
+        mt_summary = "off"
+    sep_summary = separator.device_tag if separator is not None else "off"
+    print(f"[Device] ASR={eff_asr_prov} | MT={mt_summary} | SEP={sep_summary}")
     if mt is not None:
         if out_mode == "hinglish" and pivot_zh:
             translate_from(mt, "你好。", "zho_Hans", "eng_Latn", beam_size=beam_size)
@@ -857,6 +869,8 @@ if __name__ == "__main__":
                     help="Disable 200-3500 Hz spectral speech band / RMS acoustic gate")
     ap.add_argument("--max-latency", type=float, default=5.0,
                     help="Target max post-VAD processing budget in seconds (default: 5.0)")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                    help="Inference device for ASR/MT/denoiser/LID/separator (default: auto)")
     a = ap.parse_args()
 
     run_continuous(
@@ -887,4 +901,5 @@ if __name__ == "__main__":
         mt_threads=a.mt_threads,
         always_denoise=a.always_denoise,
         pivot_zh=not a.no_pivot_zh,
+        device=a.device,
     )

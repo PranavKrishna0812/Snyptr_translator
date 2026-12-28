@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import sherpa_onnx
+from cuda_utils import resolve_sherpa_provider
 
 DEFAULT_VAD_MODEL = "models/vad/silero_vad.onnx"
 VAD_DOWNLOAD_URL = (
@@ -27,11 +28,13 @@ class SileroVAD:
         min_silence_duration: float = 0.55,
         min_speech_duration: float = 0.18,
         max_speech_duration: float = 4.0,
+        provider: str = "auto",
     ):
         path = Path(model_path)
         if not path.is_file():
             raise FileNotFoundError(_missing_vad_message(model_path))
 
+        prov = resolve_sherpa_provider(provider, probe_model=str(path))
         silero_cfg = sherpa_onnx.SileroVadModelConfig(
             model=str(path),
             threshold=float(threshold),
@@ -44,7 +47,7 @@ class SileroVAD:
             silero_vad=silero_cfg,
             sample_rate=16000,
             num_threads=1,
-            provider="cpu",
+            provider=prov,
         )
         self._vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
 
@@ -83,6 +86,7 @@ def load_silero_vad(
     min_silence_duration: float = 0.55,
     min_speech_duration: float = 0.18,
     max_speech_duration: float = 4.0,
+    provider: str = "auto",
 ):
     """Load SileroVAD, or warn and return None if disabled or model file is missing."""
     if not enabled:
@@ -97,6 +101,7 @@ def load_silero_vad(
         min_silence_duration=min_silence_duration,
         min_speech_duration=min_speech_duration,
         max_speech_duration=max_speech_duration,
+        provider=provider,
     )
 
 
