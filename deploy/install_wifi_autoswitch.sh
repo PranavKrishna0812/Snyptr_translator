@@ -16,9 +16,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 POD_SSID="${POD_SSID:-Translator-Pod}"
 POD_PASS="${POD_PASS:-12345678}"
 AUTOSWITCH_SCRIPT="${REPO_ROOT}/deploy/jetson_pod_autoswitch.sh"
+CONNECTOR_SCRIPT="${REPO_ROOT}/deploy/jetson_pod_connector.py"
 SERVICE_PATH="/etc/systemd/system/snyptr-wifi-autoswitch.service"
 
-chmod +x "${AUTOSWITCH_SCRIPT}"
+chmod +x "${CONNECTOR_SCRIPT}" "${AUTOSWITCH_SCRIPT}"
 
 # Ensure NetworkManager has the Translator-Pod profile saved with fast-connect settings
 if nmcli -t -f NAME con show | grep -Fxq "${POD_SSID}"; then
@@ -48,14 +49,16 @@ echo "[INFO] Configured fast-connect settings for '${POD_SSID}' (2.4GHz, no IPv6
 cat > "${SERVICE_PATH}" <<EOF
 [Unit]
 Description=Auto-switch Jetson Wi-Fi to Translator-Pod AP when ESP32-P4 starts recording
-After=NetworkManager.service
-Wants=NetworkManager.service
+After=NetworkManager.service wpa_supplicant.service
+Wants=NetworkManager.service wpa_supplicant.service
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/env bash ${AUTOSWITCH_SCRIPT}
+Type=notify
+ExecStart=/usr/bin/python3 -u ${CONNECTOR_SCRIPT}
 Restart=always
-RestartSec=3
+RestartSec=2
+WatchdogSec=15
+TimeoutStopSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -64,6 +67,9 @@ EOF
 systemctl daemon-reload
 systemctl enable snyptr-wifi-autoswitch.service
 systemctl restart snyptr-wifi-autoswitch.service
+sleep 2
 
 echo "[INFO] Service status: $(systemctl is-active snyptr-wifi-autoswitch.service)"
 echo "[INFO] Active Wi-Fi:   $(nmcli -t -f NAME,TYPE con show --active | awk -F: '$2=="802-11-wireless"{print $1; exit}')"
+echo "[INFO] Recent connector logs:"
+journalctl -u snyptr-wifi-autoswitch.service -n 8 --no-pager

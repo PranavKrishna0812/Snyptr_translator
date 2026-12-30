@@ -800,9 +800,29 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             diag_max_peak = 0.0
             diag_max_vad = 0.0
             last_mic_log = time.monotonic()
+            last_blk_time = time.monotonic()
 
             while True:
                 blk = pcm_q.get()
+                now_blk = time.monotonic()
+                if now_blk - last_blk_time >= 3.0:
+                    frame_vad.reset()
+                    pcm_buf = np.zeros(0, dtype=np.float32)
+                    active.clear()
+                    pre_roll.clear()
+                    in_speech = False
+                    in_rollover = False
+                    silence_frames = 0
+                    onset_streak = 0
+                    speech_frames = 0
+                    if hasattr(lcd, "_last_short_status"):
+                        lcd._last_short_status = ""
+                    lcd.set_status_only(listening_status(), info)
+                    print(
+                        f"[SESSION] Audio stream reconnected after {now_blk - last_blk_time:.1f}s -> reset VAD & HUD",
+                        flush=True,
+                    )
+                last_blk_time = now_blk
                 pcm_buf = blk if len(pcm_buf) == 0 else np.concatenate([pcm_buf, blk])
 
                 while len(pcm_buf) >= 512:
