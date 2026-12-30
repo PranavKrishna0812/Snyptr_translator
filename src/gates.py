@@ -62,6 +62,47 @@ def passes_acoustic_gate(
     return True, "ok"
 
 
+def fast_denoise_16k(
+    audio_16k: np.ndarray,
+    sr: int = 16000,
+    noise_floor_rms: float = 0.0,
+) -> np.ndarray:
+    """Fast (<2 ms) pure-NumPy FFT bandpass + gentle Wiener noise-floor suppression."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    n = len(arr)
+    if n < 256:
+        return np.ascontiguousarray(arr, dtype=np.float32)
+
+    x = arr - float(np.mean(arr))
+    spec = np.fft.rfft(x)
+    mag = np.abs(spec)
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+
+    # Smooth bandpass mask: suppress sub-140 Hz hum/rumble and >6.5 kHz hiss
+    mask = np.ones_like(freqs, dtype=np.float32)
+    low_stop = freqs < 140.0
+    low_ramp = (freqs >= 140.0) & (freqs < 200.0)
+    high_ramp = (freqs > 5500.0) & (freqs <= 6500.0)
+    high_stop = freqs > 6500.0
+    mask[low_stop] = 0.05
+    if np.any(low_ramp):
+        mask[low_ramp] = 0.05 + 0.95 * ((freqs[low_ramp] - 140.0) / 60.0)
+    if np.any(high_ramp):
+        mask[high_ramp] = 1.0 - 0.75 * ((freqs[high_ramp] - 5500.0) / 1000.0)
+    mask[high_stop] = 0.25
+
+    # Gentle Wiener / spectral-floor attenuation proportional to estimated room floor
+    if noise_floor_rms > 0.0:
+        est_noise = float(noise_floor_rms) * np.sqrt(float(n)) * 0.55
+        power = mag * mag
+        noise_pow = est_noise * est_noise
+        wiener = np.maximum(0.15, (power - noise_pow) / (power + 1e-12))
+        mask = mask * wiener.astype(np.float32)
+
+    out = np.fft.irfft(spec * mask, n=n)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
 def check_zh_gate(
     text: str,
     lang_tag: str = "",
@@ -74,13 +115,10 @@ def check_zh_gate(
     if ev in NOISE_EVENT_TAGS:
         return False, 0.0, f"noise_event ({ev})"
 
-    lang = normalize_tag(lang_tag)
-    if lang not in CHINESE_DIALECT_TAGS:
-        return False, 0.0, f"non_zh_lang ({lang})"
-
     if not text or not text.strip():
         return False, 0.0, "empty_transcript"
 
+    lang = normalize_tag(lang_tag)
     zh_cnt = 0
     non_filler = 0
     latin_cnt = 0
@@ -108,6 +146,10 @@ def check_zh_gate(
         else:
             prev = ""
             run = 0
+
+    # Allow pure-Chinese text (e.g. '什么名？') even if SenseVoice mis-tags short speech as <|en|>
+    if lang not in CHINESE_DIALECT_TAGS and not (zh_cnt >= 2 and latin_cnt == 0):
+        return False, 0.0, f"non_zh_lang ({lang})"
 
     if total == 0 or zh_cnt < min_chars or non_filler < 1:
         return False, 0.0, "too_short_or_filler_only"
