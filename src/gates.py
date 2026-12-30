@@ -53,8 +53,8 @@ def passes_acoustic_gate(
         return False, "segment_too_short"
     rms_val = float(np.sqrt(np.mean(arr ** 2)))
     peak = float(np.max(np.abs(arr)))
-    min_rms = max(0.0025, noise_floor_rms * 1.15)
-    if rms_val < min_rms or peak < 0.01:
+    min_rms = max(0.0010, noise_floor_rms * 1.05)
+    if rms_val < min_rms or peak < 0.004:
         return False, f"low_snr (rms={rms_val:.4f}, peak={peak:.4f})"
     band_ratio = speech_band_energy_ratio(arr, sr=16000)
     if band_ratio < min_band_ratio:

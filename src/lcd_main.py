@@ -427,7 +427,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     max_frames = max(16, int(round(max_utt_sec * BPS)))      # ~3.0 s continuous rollover
     min_frames = 6                                           # ~192 ms minimum speech segment
     soft_frames = max(min_frames + 4, int(round(max_utt_sec * 0.65 * BPS)))
-    onset_thresh = max(vad_thresh, 0.40)
+    onset_thresh = max(vad_thresh, 0.35)
     sustain_thresh = max(vad_thresh - 0.08, 0.28)
     onset_debounce = 2
     min_density = 0.20
@@ -760,6 +760,11 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             onset_streak = 0
             speech_frames = 0
             noise_floor_rms = 0.003
+            diag_pkts = 0
+            diag_max_rms = 0.0
+            diag_max_peak = 0.0
+            diag_max_vad = 0.0
+            last_mic_log = time.monotonic()
 
             while True:
                 blk = pcm_q.get()
@@ -770,14 +775,41 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     pcm_buf = pcm_buf[512:]
 
                     level = rms(frame)
+                    frame_peak = float(np.max(np.abs(frame)))
                     prob = frame_vad.predict(frame)
 
+                    diag_pkts += 1
+                    if level > diag_max_rms:
+                        diag_max_rms = level
+                    if frame_peak > diag_max_peak:
+                        diag_max_peak = frame_peak
+                    if prob > diag_max_vad:
+                        diag_max_vad = prob
+
                     if not in_speech:
+                        now_m = time.monotonic()
+                        if now_m - last_mic_log >= 5.0:
+                            print(
+                                f"[MIC] pkts={diag_pkts} rms={diag_max_rms:.4f} "
+                                f"peak={diag_max_peak:.4f} vad_max={diag_max_vad:.2f} "
+                                f"floor={noise_floor_rms:.4f}",
+                                flush=True,
+                            )
+                            diag_pkts = 0
+                            diag_max_rms = 0.0
+                            diag_max_peak = 0.0
+                            diag_max_vad = 0.0
+                            last_mic_log = now_m
+
                         if prob < 0.35:
                             noise_floor_rms = 0.96 * noise_floor_rms + 0.04 * level
                         pre_roll.append(frame)
 
-                        onset_min_rms = max(0.002, noise_floor_rms * 1.25)
+                        onset_min_rms = (
+                            max(0.0008, noise_floor_rms * 1.05)
+                            if prob >= 0.65
+                            else max(0.0015, noise_floor_rms * 1.15)
+                        )
                         if prob >= onset_thresh and level >= onset_min_rms:
                             onset_streak += 1
                             if onset_streak >= onset_debounce:

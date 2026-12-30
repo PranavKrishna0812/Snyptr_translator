@@ -59,9 +59,9 @@
 #define SAMPLES             512
 #define AUDIO_PKT_BYTES     (2 + SAMPLES * 2) // 1026 bytes
 
-// ES8311 analog mic PGA gain: 0=0dB .. 4=+24dB .. 7=+42dB
-#define ES8311_MIC_GAIN_VAL 4
-#define MIC_DIG_GAIN_NUM    2
+// ES8311 analog mic PGA gain: 0=0dB .. 6=+36dB .. 7=+42dB
+#define ES8311_MIC_GAIN_VAL 6
+#define MIC_DIG_GAIN_NUM    4
 #define MIC_DIG_GAIN_DEN    1
 
 // Jetson Pod AP credentials (active ONLY during Live Recording)

@@ -350,19 +350,21 @@ static void runHardwareSelfTest() {
     Serial.printf("[SELFTEST] PMIC     [PASS] AXP2101 OK | Battery=%d%% (%umV)\n", bp, (unsigned)bmv);
   }
 
-  // 5. Audio (ES8311 + I2S0 RX) — sample 8 fresh blocks (~256 ms)
+  // 5. Audio (ES8311 + I2S0 RX) — sample 16 fresh blocks (~512 ms)
   if (!gEs8311Ready || !rxHandle) {
     fail++;
     Serial.printf("[SELFTEST] AUDIO    [FAIL] ES8311=%s | I2S=%s\n",
                   gEs8311Ready ? "OK" : "ERR", rxHandle ? "OK" : "ERR");
   } else {
+    int32_t minPeak = 32767;
     int32_t maxPeak = 0;
     double sumSq = 0.0;
     uint32_t nSamp = 0;
     int goodBlocks = 0;
-    for (int b = 0; b < 8; b++) {
+    for (int b = 0; b < 16; b++) {
       if (!readMicBlock()) continue;
       goodBlocks++;
+      int32_t blkPeak = 0;
       for (int i = 0; i < SAMPLES; i++) {
         int32_t x = ((int32_t)i2sSamples[i] * MIC_DIG_GAIN_NUM) / MIC_DIG_GAIN_DEN;
         int32_t y = x - hpPrevX + ((hpPrevY * 252) >> 8);
@@ -371,23 +373,26 @@ static void runHardwareSelfTest() {
         if (y > 32767) y = 32767;
         else if (y < -32768) y = -32768;
         int32_t mag = (y < 0) ? -y : y;
+        if (mag > blkPeak) blkPeak = mag;
         if (mag > maxPeak) maxPeak = mag;
         sumSq += (double)y * (double)y;
         nSamp++;
       }
+      if (blkPeak < minPeak) minPeak = blkPeak;
     }
+    if (goodBlocks == 0) minPeak = 0;
     int32_t rms = (nSamp > 0) ? (int32_t)sqrt(sumSq / nSamp) : 0;
     if (goodBlocks == 0) {
       fail++;
       Serial.println("[SELFTEST] AUDIO    [FAIL] ES8311 OK but I2S0 read timed out");
     } else if (maxPeak > 10 && maxPeak < 32700) {
       pass++;
-      Serial.printf("[SELFTEST] AUDIO    [PASS] ES8311+I2S0 OK | blocks=%d/8 | peak=%ld | rms=%ld\n",
-                    goodBlocks, (long)maxPeak, (long)rms);
+      Serial.printf("[SELFTEST] AUDIO    [PASS] ES8311+I2S0 OK | gain=+%udB/%dx | blocks=%d/16 | min_peak=%ld | max_peak=%ld | rms=%ld\n",
+                    (unsigned)(ES8311_MIC_GAIN_VAL * 6), MIC_DIG_GAIN_NUM, goodBlocks, (long)minPeak, (long)maxPeak, (long)rms);
     } else {
       warn++;
-      Serial.printf("[SELFTEST] AUDIO    [WARN] ES8311+I2S0 active | peak=%ld | rms=%ld (quiet or clipped)\n",
-                    (long)maxPeak, (long)rms);
+      Serial.printf("[SELFTEST] AUDIO    [WARN] ES8311+I2S0 active | gain=+%udB/%dx | min_peak=%ld | max_peak=%ld | rms=%ld (quiet or clipped)\n",
+                    (unsigned)(ES8311_MIC_GAIN_VAL * 6), MIC_DIG_GAIN_NUM, (long)minPeak, (long)maxPeak, (long)rms);
     }
   }
 
@@ -675,7 +680,7 @@ static void handleUdpControl() {
       lastHelloMs = millis();
       xSemaphoreTake(uiMutex, portMAX_DELAY);
       sanitizeAsciiLine(rxBuf + 1, gLive.hudStatus, sizeof(gLive.hudStatus), true);
-      if (gCurrentApp == APP_LIVE) uiDirtyBody = true;
+      if (gCurrentApp == APP_LIVE) uiDirtyLiveStrip = true;
       xSemaphoreGive(uiMutex);
     }
   }

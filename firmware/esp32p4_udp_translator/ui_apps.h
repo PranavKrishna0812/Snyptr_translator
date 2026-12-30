@@ -222,6 +222,21 @@ static inline void drawLiveStatusStrip(St7796Display &d) {
 }
 
 // Compact 30px top control strip for fullscreen Jetson live translation
+static inline void drawLiveCompactMicBar(St7796Display &d, bool force = false) {
+  static uint8_t lastPct = 255;
+  static bool lastPaused = false;
+  uint8_t micPct = 0;
+  if (!gLive.paused && gLive.micEnabled) {
+    float norm = min(1.0f, sqrtf((float)liveMicPeak / 6000.0f));
+    micPct = (uint8_t)(norm * 100.0f);
+  }
+  if (!force && micPct == lastPct && gLive.paused == lastPaused) return;
+  lastPct = micPct;
+  lastPaused = gLive.paused;
+  uint16_t fillCol = gLive.paused ? COL_AMBER : (micPct >= 80 ? COL_RED : (micPct >= 45 ? COL_AMBER : COL_GREEN));
+  d.drawProgressBar(46, 16, 176, 10, micPct, fillCol, COL_BLACK, COL_DIVIDER);
+}
+
 static inline void drawLiveCompactBar(St7796Display &d) {
   d.fillRect(0, 0, HUD_W, 30, COL_TOPBAR);
   d.fillRect(0, 30, HUD_W, 2, COL_DIVIDER);
@@ -229,9 +244,12 @@ static inline void drawLiveCompactBar(St7796Display &d) {
   // [<] Home exit button
   d.drawButton(2, 2, 40, 26, "<", 2, COL_BTN_BG, COL_WHITE, COL_DIVIDER);
 
-  // Compact status / timer / history position
-  char st[32];
-  uint16_t stCol = COL_GREEN;
+  // Solid REC indicator dot (red when live, amber when paused)
+  d.fillRect(46, 5, 8, 8, gLive.paused ? COL_AMBER : COL_RED);
+
+  // Compact timer + live HUD status (SPEAKING / LISTENING / HIST)
+  char st[36];
+  uint16_t stCol = COL_CYAN;
   if (gLive.scrollOffset > 0 && gLive.recentCount > 0) {
     snprintf(st, sizeof(st), "HIST %d/%d", gLive.scrollOffset + 1, gLive.recentCount);
     stCol = COL_CYAN;
@@ -244,25 +262,21 @@ static inline void drawLiveCompactBar(St7796Display &d) {
     stCol = COL_AMBER;
   } else {
     uint32_t elSec = (millis() - gLive.recChunkStartMs) / 1000UL;
+    const bool isSpk = (gLive.hudStatus[0] && strstr(gLive.hudStatus, "SPEAK") != nullptr);
+    const char *stTag = isSpk ? "SPEAKING" : (gLive.hudStatus[0] ? gLive.hudStatus : "LISTENING");
     if (sdMounted && gLive.currentFileId > 0) {
-      snprintf(st, sizeof(st), "REC %02lu:%02lu #%u",
-               (unsigned long)(elSec / 60), (unsigned long)(elSec % 60), gLive.currentFileId);
+      snprintf(st, sizeof(st), "%02lu:%02lu #%u %.14s",
+               (unsigned long)(elSec / 60), (unsigned long)(elSec % 60), gLive.currentFileId, stTag);
     } else {
-      snprintf(st, sizeof(st), "REC %02lu:%02lu",
-               (unsigned long)(elSec / 60), (unsigned long)(elSec % 60));
+      snprintf(st, sizeof(st), "%02lu:%02lu %.18s",
+               (unsigned long)(elSec / 60), (unsigned long)(elSec % 60), stTag);
     }
-    stCol = COL_GREEN;
+    stCol = isSpk ? COL_GREEN : COL_CYAN;
   }
-  d.drawText(48, 6, st, 1, stCol, COL_TOPBAR, 24);
+  d.drawText(58, 4, st, 1, stCol, COL_TOPBAR, 27);
 
-  // Inline mini mic level bar under status text
-  uint8_t micPct = 0;
-  if (!gLive.paused && gLive.micEnabled) {
-    float norm = min(1.0f, sqrtf((float)liveMicPeak / 18000.0f));
-    micPct = (uint8_t)(norm * 100.0f);
-  }
-  d.drawProgressBar(48, 19, 120, 6, micPct,
-                    gLive.paused ? COL_AMBER : COL_GREEN, COL_BLACK, COL_DIVIDER);
+  // Prominent responsive live mic level bar under status text
+  drawLiveCompactMicBar(d, true);
 
   // [PAUSE] / [RESUME] button
   d.drawButton(230, 2, 120, 26, gLive.paused ? "RESUME" : "PAUSE", 2,
@@ -271,21 +285,6 @@ static inline void drawLiveCompactBar(St7796Display &d) {
 
   // [STOP] button
   d.drawButton(354, 2, 122, 26, "STOP", 2, COL_RED_BG, COL_WHITE, COL_RED);
-}
-
-static inline void drawLiveCompactMicBar(St7796Display &d) {
-  static uint8_t lastPct = 255;
-  static bool lastPaused = false;
-  uint8_t micPct = 0;
-  if (!gLive.paused && gLive.micEnabled) {
-    float norm = min(1.0f, sqrtf((float)liveMicPeak / 18000.0f));
-    micPct = (uint8_t)(norm * 100.0f);
-  }
-  if (micPct == lastPct && gLive.paused == lastPaused) return;
-  lastPct = micPct;
-  lastPaused = gLive.paused;
-  d.drawProgressBar(48, 19, 120, 6, micPct,
-                    gLive.paused ? COL_AMBER : COL_GREEN, COL_BLACK, COL_DIVIDER);
 }
 
 static inline void drawLiveFullscreenBody(St7796Display &d) {
