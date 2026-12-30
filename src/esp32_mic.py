@@ -71,6 +71,7 @@ class WifiMic:
         self.last_seq = None
         self.bad = 0                          # packets lost so far
         self.last_hello = 0.0
+        self.last_rx = 0.0
         self._hello()
 
     def _hello(self):
@@ -107,6 +108,7 @@ class WifiMic:
             self.sock.settimeout(0.1)
         self.last_seq = None
         self.bad = 0
+        self.last_rx = 0.0
 
     def wait_ready(self, timeout=4.0):
         """Confirm bidirectional UDP link with the ESP32-S3 before testing."""
@@ -123,7 +125,9 @@ class WifiMic:
         return False
 
     def read_block(self):
-        if time.time() - self.last_hello > 1.0:
+        now = time.time()
+        hello_interval = 0.20 if (now - self.last_rx > 1.0) else 1.0
+        if now - self.last_hello >= hello_interval:
             self._hello()
         try:
             data, _ = self.sock.recvfrom(2048)
@@ -131,6 +135,7 @@ class WifiMic:
             return None
         if len(data) != 2 + SAMPLES * 2:
             return None
+        self.last_rx = time.time()
         seq = int.from_bytes(data[:2], "little")
         if self.last_seq is not None:
             gap = (seq - self.last_seq - 1) & 0xFFFF

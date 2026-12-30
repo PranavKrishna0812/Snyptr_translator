@@ -20,16 +20,30 @@ SERVICE_PATH="/etc/systemd/system/snyptr-wifi-autoswitch.service"
 
 chmod +x "${AUTOSWITCH_SCRIPT}"
 
-# Ensure NetworkManager has the Translator-Pod profile saved with high priority
+# Ensure NetworkManager has the Translator-Pod profile saved with fast-connect settings
 if nmcli -t -f NAME con show | grep -Fxq "${POD_SSID}"; then
-    nmcli con mod "${POD_SSID}" connection.autoconnect yes connection.autoconnect-priority 100
-    echo "[INFO] Updated existing NetworkManager profile '${POD_SSID}' (priority=100)"
+    echo "[INFO] Updating existing NetworkManager profile '${POD_SSID}'..."
 else
     nmcli con add type wifi ifname "*" con-name "${POD_SSID}" ssid "${POD_SSID}" \
         wifi-sec.key-mgmt wpa-psk wifi-sec.psk "${POD_PASS}" \
         connection.autoconnect yes connection.autoconnect-priority 100
-    echo "[INFO] Created NetworkManager profile '${POD_SSID}' (priority=100)"
+    echo "[INFO] Created NetworkManager profile '${POD_SSID}'"
 fi
+
+nmcli con mod "${POD_SSID}" \
+    connection.autoconnect yes \
+    connection.autoconnect-priority 100 \
+    802-11-wireless.band bg \
+    802-11-wireless.powersave 2 \
+    802-11-wireless.mac-address-randomization 1 \
+    ipv6.method disabled \
+    ipv4.method manual \
+    ipv4.addresses 192.168.4.10/24 \
+    ipv4.gateway 192.168.4.1 \
+    ipv4.ignore-auto-dns yes
+# Best-effort channel hint (some NM versions only accept channel for AP mode)
+nmcli con mod "${POD_SSID}" 802-11-wireless.channel 1 2>/dev/null || true
+echo "[INFO] Configured fast-connect settings for '${POD_SSID}' (2.4GHz, no IPv6, static 192.168.4.10/24)"
 
 cat > "${SERVICE_PATH}" <<EOF
 [Unit]
@@ -48,7 +62,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now snyptr-wifi-autoswitch.service
+systemctl enable snyptr-wifi-autoswitch.service
+systemctl restart snyptr-wifi-autoswitch.service
 
 echo "[INFO] Service status: $(systemctl is-active snyptr-wifi-autoswitch.service)"
 echo "[INFO] Active Wi-Fi:   $(nmcli -t -f NAME,TYPE con show --active | awk -F: '$2=="802-11-wireless"{print $1; exit}')"
