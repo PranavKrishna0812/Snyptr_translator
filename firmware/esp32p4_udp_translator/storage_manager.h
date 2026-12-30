@@ -128,12 +128,8 @@ public:
     }
     if (!_recOpen && !openRecordingFile()) return;
 
-    const uint32_t elSec = (millis() - _chunkStartMs) / 1000UL;
-    const uint32_t mm = elSec / 60UL;
-    const uint32_t ss = elSec % 60UL;
-
     char line[280];
-    snprintf(line, sizeof(line), "[%02lu:%02lu] %s\n", (unsigned long)mm, (unsigned long)ss, sentence);
+    snprintf(line, sizeof(line), "%s\n", sentence);
 
     xSemaphoreTake(sdMutex, portMAX_DELAY);
     size_t written = _recFile.print(line);

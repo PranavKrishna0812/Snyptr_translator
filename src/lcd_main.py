@@ -142,19 +142,47 @@ class LineByLineLCD:
                 put_bounded_drop_oldest(self.line_q, (line, None, status, info))
 
 
-def translate_from(mt, text, src_lang, tgt_lang, beam_size=2, max_decoding_length=72):
+_SENT_SPLIT_RE = re.compile(r"(?<=[。！？.!?])\s*")
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split((text or "").strip()) if p.strip()]
+    if len(parts) <= 1:
+        return parts or ([text.strip()] if text and text.strip() else [])
+    merged: list[str] = []
+    for p in parts:
+        # Merge tiny punctuation/single-char fragments into the previous sentence
+        if merged and len(re.sub(r"[\s。！？.!?,，、；;：:]", "", p)) <= 2:
+            merged[-1] = merged[-1] + p
+        else:
+            merged.append(p)
+    return merged
+
+
+def translate_from(mt, text, src_lang, tgt_lang, beam_size=2, max_decoding_length=128):
+    sents = _split_sentences(text)
+    if not sents:
+        return ""
     tr, tok = mt
     tok.src_lang = src_lang
-    src = tok.convert_ids_to_tokens(tok.encode(text))
+    tokenized = [tok.convert_ids_to_tokens(tok.encode(s)) for s in sents]
     out = tr.translate_batch(
-        [src],
-        target_prefix=[[tgt_lang]],
+        tokenized,
+        target_prefix=[[tgt_lang]] * len(tokenized),
         beam_size=beam_size,
         max_decoding_length=max_decoding_length,
         repetition_penalty=1.15,
         no_repeat_ngram_size=3,
     )
-    return tok.decode(tok.convert_tokens_to_ids(out[0].hypotheses[0][1:]))
+    decoded: list[str] = []
+    for res in out:
+        hyp = res.hypotheses[0]
+        if hyp and hyp[0] == tgt_lang:
+            hyp = hyp[1:]
+        d = tok.decode(tok.convert_tokens_to_ids(hyp), skip_special_tokens=True).strip()
+        if d:
+            decoded.append(d)
+    return " ".join(decoded)
 
 
 def translate_chinese(mt, normalizer, text, lang_tag, out_mode, beam_size=2, pivot_yue=True, pivot_zh=True):
@@ -305,13 +333,13 @@ class P4Display:
 
 
 def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_mode="hinglish",
-                   silence_sec=0.42, manual_thresh=0.0,
+                   silence_sec=0.48, manual_thresh=0.0,
                    denoise=True, denoise_model=DEFAULT_DENOISER_MODEL,
-                   vad_mode="silero", vad_thresh=0.32, max_utt_sec=3.0, vad_model=DEFAULT_VAD_MODEL,
+                   vad_mode="silero", vad_thresh=0.32, max_utt_sec=5.0, vad_model=DEFAULT_VAD_MODEL,
                    sep_mode="auto", sep_model=DEFAULT_SEP_MODEL, sep_device="auto",
                    agc=False, use_lid=False, lid_dir=DEFAULT_LID_DIR,
                    beam_size=2, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0,
-                   overlap_sec=0.16, asr_threads=0, mt_threads=0, always_denoise=False,
+                   overlap_sec=0.25, asr_threads=0, mt_threads=0, always_denoise=True,
                    pivot_zh=True, device="auto", display_mode="p4"):
     print("Loading models...")
     cores = os.cpu_count() or 4
@@ -426,10 +454,10 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
     sil_frames = max(4, int(round(silence_sec * BPS)))       # ~416 ms default pause
     max_frames = max(16, int(round(max_utt_sec * BPS)))      # ~3.0 s continuous rollover
     min_frames = 6                                           # ~192 ms minimum speech segment
-    soft_frames = max(min_frames + 4, int(round(max_utt_sec * 0.65 * BPS)))
-    onset_thresh = max(vad_thresh, 0.35)
+    soft_frames = max(min_frames + 4, int(round(max_utt_sec * 0.75 * BPS)))
+    onset_thresh = max(vad_thresh, 0.45)
     sustain_thresh = max(vad_thresh - 0.08, 0.28)
-    onset_debounce = 2
+    onset_debounce = 3
     min_density = 0.20
 
     stats_lock = threading.Lock()
@@ -639,11 +667,13 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     is_rollover=is_rollover,
                 )
 
-                # Fallback to raw segment if denoiser over-suppressed quiet speech
+                # Only fall back to raw segment if denoiser nearly zeroed out genuinely loud speech
                 if (
                     not translated_any
                     and not confirmed_non_zh
                     and sig is not proc_raw
+                    and float(np.abs(sig).max()) < 0.008
+                    and float(np.abs(proc_raw).max()) >= 0.05
                     and (time.perf_counter() - t_emit) <= (max_latency_sec * 0.65)
                 ):
                     translated_any, raw_diag, _, raw_reason = _run_asr_pass(
@@ -805,11 +835,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                             noise_floor_rms = 0.96 * noise_floor_rms + 0.04 * level
                         pre_roll.append(frame)
 
-                        onset_min_rms = (
-                            max(0.0008, noise_floor_rms * 1.05)
-                            if prob >= 0.65
-                            else max(0.0015, noise_floor_rms * 1.15)
-                        )
+                        onset_min_rms = max(0.004, noise_floor_rms * 1.45)
                         if prob >= onset_thresh and level >= onset_min_rms:
                             onset_streak += 1
                             if onset_streak >= onset_debounce:
@@ -833,7 +859,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
 
                         reached_end = silence_frames >= sil_frames
                         reached_max = len(active) >= max_frames
-                        soft_hit = (len(active) >= soft_frames) and (silence_frames >= 2)
+                        soft_hit = (len(active) >= soft_frames) and (silence_frames >= 5)
                         if reached_end or reached_max or soft_hit:
                             density = speech_frames / max(len(active), 1)
                             if len(active) >= min_frames and density >= min_density:
@@ -849,13 +875,13 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                                 in_rollover = False
                                 silence_frames = 0
                                 speech_frames = 0
+                                frame_vad.reset()
                                 lcd.set_status_only(listening_status(), info)
                             else:
                                 active = active[-overlap_frames:]
                                 speech_frames = len(active)
                                 silence_frames = 0
                                 in_rollover = True
-                                frame_vad.reset()
         else:
             preroll = deque(maxlen=pre_roll_frames)
             utt = []
@@ -927,14 +953,16 @@ if __name__ == "__main__":
                     help="Input speech language: 'zh' (Chinese only), 'en' (English), or 'auto' (both)")
     ap.add_argument("--out", default="hinglish", choices=["hinglish", "en"],
                     help="LCD output format: 'hinglish' or 'en'")
-    ap.add_argument("--silence", type=float, default=0.42,
-                    help="Pause duration in seconds that marks end of a sentence (default: 0.42)")
+    ap.add_argument("--silence", type=float, default=0.48,
+                    help="Pause duration in seconds that marks end of a sentence (default: 0.48)")
     ap.add_argument("--thresh", type=float, default=0.0,
                     help="Manual loudness threshold (0 = automatic adaptive threshold)")
     ap.add_argument("--no-denoise", action="store_true",
                     help="Disable speech noise cancellation")
     ap.add_argument("--always-denoise", action="store_true",
-                    help="Run DPDFNet4 on every segment instead of only noisy segments")
+                    help="Run DPDFNet4 on every segment (default)")
+    ap.add_argument("--auto-denoise", action="store_true",
+                    help="Run DPDFNet4 only on segments with low speech-band ratio")
     ap.add_argument("--denoise-model", default=DEFAULT_DENOISER_MODEL,
                     help="Path to sherpa-onnx speech denoiser ONNX model (DPDFNet or GTCRN)")
     ap.add_argument("--vad", default="silero", choices=["silero", "rms"],
@@ -945,10 +973,10 @@ if __name__ == "__main__":
                     help="Enable automatic gain control boost inside ASR worker")
     ap.add_argument("--no-agc", action="store_true",
                     help="Disable automatic gain control boost (default)")
-    ap.add_argument("--max-utt", type=float, default=3.0,
-                    help="Max utterance length in seconds before zero-gap rollover (default: 3.0)")
-    ap.add_argument("--overlap", type=float, default=0.16,
-                    help="Overlap duration in seconds kept across continuous rollover cuts (default: 0.16)")
+    ap.add_argument("--max-utt", type=float, default=5.0,
+                    help="Max utterance length in seconds before zero-gap rollover (default: 5.0)")
+    ap.add_argument("--overlap", type=float, default=0.25,
+                    help="Overlap duration in seconds kept across continuous rollover cuts (default: 0.25)")
     ap.add_argument("--asr-threads", type=int, default=0,
                     help="SenseVoice CPU threads (0 = auto: 2 on <=6-core boards, 4 otherwise)")
     ap.add_argument("--mt-threads", type=int, default=0,
@@ -1009,7 +1037,7 @@ if __name__ == "__main__":
         overlap_sec=a.overlap,
         asr_threads=a.asr_threads,
         mt_threads=a.mt_threads,
-        always_denoise=a.always_denoise,
+        always_denoise=(not a.auto_denoise),
         pivot_zh=not a.no_pivot_zh,
         device=a.device,
         display_mode=a.display,

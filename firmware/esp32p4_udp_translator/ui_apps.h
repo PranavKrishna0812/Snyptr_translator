@@ -227,7 +227,7 @@ static inline void drawLiveCompactMicBar(St7796Display &d, bool force = false) {
   static bool lastPaused = false;
   uint8_t micPct = 0;
   if (!gLive.paused && gLive.micEnabled) {
-    float norm = min(1.0f, sqrtf((float)liveMicPeak / 6000.0f));
+    float norm = min(1.0f, sqrtf((float)liveMicPeak / 12000.0f));
     micPct = (uint8_t)(norm * 100.0f);
   }
   if (!force && micPct == lastPct && gLive.paused == lastPaused) return;

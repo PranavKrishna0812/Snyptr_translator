@@ -47,7 +47,7 @@ public:
     if (!writeReg(0x37, 0x08)) return false;
 
     if (micGainVal > 7) micGainVal = 7;
-    if (!writeReg(0x17, 0xD8)) return false; // +12.5 dB ADC digital volume (was 0xC8)
+    if (!writeReg(0x17, 0xCC)) return false; // +6.5 dB ADC digital volume (clean, non-clipping)
     if (!writeReg(0x14, 0x1A)) return false;
     if (!writeReg(0x16, micGainVal)) return false;
 
