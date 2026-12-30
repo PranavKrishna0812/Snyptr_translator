@@ -23,6 +23,13 @@ def draw_lcd(frame_str):
     print("+" + "-" * COLS + "+")
 
 
+def draw_p4_hud(sentence):
+    print("\n[SIMULATED ESP32-P4 3.5\" HUD]")
+    print("=" * 48)
+    print(sentence)
+    print("=" * 48)
+
+
 def load_wav_16k(path):
     with wave.open(path, "rb") as w:
         assert w.getframerate() == SR, f"Expected {SR} Hz WAV, got {w.getframerate()} Hz"
@@ -84,6 +91,19 @@ if __name__ == "__main__":
                             if a.exit_after_t and t_frames >= a.exit_after_t:
                                 print("Received target LCD translation frame(s); exiting simulator.")
                                 raise SystemExit(0)
+                    elif data[:1] == b"P":
+                        last_hello = time.time()
+                        text = data[1:].decode("ascii", "replace")
+                        draw_p4_hud(text)
+                        if text.strip():
+                            t_frames += 1
+                            if a.exit_after_t and t_frames >= a.exit_after_t:
+                                print("Received target P4 translation frame(s); exiting simulator.")
+                                raise SystemExit(0)
+                    elif data[:1] == b"S":
+                        last_hello = time.time()
+                        status = data[1:].decode("ascii", "replace")
+                        print(f"[P4 STATUS] {status}")
             except socket.timeout:
                 pass
 

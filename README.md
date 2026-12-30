@@ -93,7 +93,66 @@ python3 scripts/verify_jetson_cuda.py
 
 ---
 
-## 3. ESP32-S3 Wiring
+## 3. ESP32-P4-WIFI6-Touch-LCD-3.5 (Primary Display Pod)
+
+Zero external wiring required! The Waveshare **ESP32-P4-WIFI6-Touch-LCD-3.5 (SKU 33511)** integrates the MCU, Wi-Fi 6 coprocessor, 3.5" IPS touchscreen, audio codec + mic, speaker amp, and PMIC on a single board.
+
+| Subsystem | Chip / Part | Bus / Pins |
+| :--- | :--- | :--- |
+| **Main MCU** | `ESP32-P4NRW32` (rev `v1.3`, dual-core + LP core) | 32 MB in-package Hex PSRAM |
+| **External Flash** | `XM25QH128DHIQT` (`U2`, 16 MB QSPI NOR Flash) | Dedicated QSPI flash pins |
+| **Wi-Fi 6 / BLE 5** | `ESP32-C6FH8` (`U1`, ESP-Hosted SDIO) | `CLK=18, CMD=19, D0..D3=14..17, RST=54` |
+| **3.5" IPS LCD** | `ST7796` (320×480 / 480×320 landscape, `SPI_MODE3`) | `MOSI=20, SCLK=21, CS=23, DC=26, RST=27, BL=28` |
+| **Touch Controller** | `FT6336` (I2C `0x38`, GT911 fallback `0x5D`/`0x14`) | Shared I2C0: `SDA=7, SCL=8`, `TP_RST=50, TP_INT=29` |
+| **Audio Codec + Mic** | `ES8311` (`U10`, I2C `0x18`) + onboard analog mic | `MCLK=13, BCLK=12, WS=10, DIN=11, DOUT=9` |
+| **Speaker Amp** | `NS4150B` (`U12`, Class-D 8Ω / 2W) | `CTRL=53` (held `LOW` during mic capture) |
+| **Camera (Unused)** | `OV5647` 5MP MIPI-CSI (SCCB `0x36`) | Shared I2C0: `SDA=7, SCL=8` + MIPI-CSI |
+| **PMIC / Core Power** | `AXP2101` (`UP1`, I2C `0x34`) + `MP1605GTF-Z` (`U4`, 1.2V buck) | Shared I2C0: `SDA=7, SCL=8` |
+| **USB-UART / Reset** | `CH343P` (`U5`) + `EMH4T2R` (`U6`, auto-reset pair) | Flashing & 115200 baud `[DIAG]` console |
+
+### Flash Firmware (Zero External Libraries Needed)
+Run [`firmware/esp32p4_udp_translator/flash_esp32p4.bat`](firmware/esp32p4_udp_translator/flash_esp32p4.bat) (defaults to `COM11`), or pass your port:
+```bat
+firmware\esp32p4_udp_translator\flash_esp32p4.bat COM11
+```
+**Critical Arduino IDE / CLI setting for silicon rev `v1.3`**: select `ChipVariant=prev3` (`Before v3.00`) — `postv3` images will not boot on rev `v1.3` silicon:
+```text
+esp32:esp32:esp32p4:ChipVariant=prev3,PSRAM=enabled,FlashSize=16M,FlashMode=qio,FlashFreq=80,PartitionScheme=app3M_fat9M_16MB,UploadMode=default,UploadSpeed=921600
+```
+
+### 3-App Cached Touchscreen OS
+- **Home Launcher**: 3 cached app cards (`LIVE`, `STORE`, `SET`) + `CLEAR CACHE` button (clears RAM views only; SD files and saved Wi-Fi stay intact).
+- **Exit Gesture**: **Swipe UP** from the bottom edge in any app (plus `< HOME` top-left button, `EXIT` in Live app, or physical `BOOT` button on `GPIO 35`) to return Home while keeping every app cached in RAM.
+- **App 1 — Live Translation**: `START REC` / `STOP REC`, `MIC: ON` / `MIC: OFF`, `EXIT`, live VU meter.
+  - While idle, the pod stays in `WIFI_STA` on whichever saved Wi-Fi network you selected in Settings.
+  - Tapping `START REC` switches to SoftAP `Translator-Pod` (`192.168.4.1`, UDP `5005`) and waits for Jetson `'H'` — **recording & SD file creation start only after Jetson connects**.
+  - Tapping `STOP REC` flushes/closes the file, exits AP mode, and reconnects to your selected saved Wi-Fi.
+- **App 2 — Storage (`1.txt`–`100.txt`)**: Crash-safe 5-minute rolling translation logs stored in `/translations/1.txt`..`100.txt` on MicroSD (`SD_MMC` 4-bit, `CLK=43, CMD=44, D0..D3=39..42`). Supports browsing, viewing pages, multi-select delete, and `BT SEND`.
+- **App 3 — Settings (`WIFI` / `BT` / `SD` / `SYS`)**:
+  - `WIFI`: Async scan, up to 10 saved networks persisted in NVS (no re-entering password), on-screen QWERTY keyboard for new networks, forget `[X]`, disconnect.
+  - `BT`: Start/Stop **BLE 5.0** GATT file transfer (`Snyptr-P4-Pod`, Nordic UART UUID `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`) with live progress bar. *(ESP32-C6 supports BLE 5.0 only — no Classic OBEX.)*
+  - `SD`: Card type, Total / Used / Free MB bar, file count, remount.
+  - `SYS`: `CLEAR CACHE`, `ROTATE: 0/180` (`MADCTL 0x68` / `0xA8`), brightness (`100% / 65% / 30%`), and live hardware diagnostics.
+
+### Receiving Files over Bluetooth (BLE 5.0)
+- **Android / PC browser (zero install)**: Open [`tools/ble_receiver.html`](tools/ble_receiver.html) in Chrome or Edge → **Connect to Snyptr-P4-Pod** → list, download, delete, or receive files pushed via `BT SEND`.
+- **Jetson / Python CLI**:
+  ```powershell
+  pip install bleak
+  python scripts/ble_receiver.py --list
+  python scripts/ble_receiver.py --get-all
+  python scripts/ble_receiver.py --listen   # auto-saves files pushed via BT SEND
+  ```
+
+### Jetson / PC CLI Usage
+- `--display p4` is the default (`P<sentence>` + `S<status>` frames for instant full-sentence rendering). Pass `--display 16x2` for the legacy 16×2 LCD protocol (`T<row0>|<row1>`).
+  ```powershell
+  python src/lcd_main.py --wifi 192.168.4.1 --src zh --out hinglish --display p4
+  ```
+
+---
+
+## 4. Legacy ESP32-S3 Wiring
 
 Flash [`firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino`](firmware/esp32s3_udp_translator/esp32s3_udp_translator.ino) using Arduino IDE (**ESP32S3 Dev Module**, Flash: 8 MB, PSRAM: Enabled). No external Arduino libraries are required.
 

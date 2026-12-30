@@ -228,6 +228,82 @@ class StreamingAGC:
         return np.ascontiguousarray(out, dtype=np.float32)
 
 
+class P4Display:
+    """Drives the Waveshare ESP32-P4 3.5" 480x320 HUD over UDP using typed frames:
+    'P'<sentence> for instant full-sentence updates and 'S'<status> for top-bar status."""
+
+    def __init__(self, mic=None):
+        self.mic = mic
+        self.lock = threading.Lock()
+        self.active = ""
+        self.history = deque(maxlen=6)
+        self.status = ""
+        self.info = ""
+        self._last_short_status = ""
+
+    @staticmethod
+    def _short_status(status: str) -> str:
+        if not status:
+            return "LISTENING"
+        head = status.split("[")[0].split("|")[0].strip()
+        return (head or "LISTENING")[:32]
+
+    def _send_status(self, status: str, force: bool = False):
+        short_st = self._short_status(status)
+        if self.mic is not None and (force or short_st != self._last_short_status):
+            self._last_short_status = short_st
+            if hasattr(self.mic, "send_packet"):
+                self.mic.send_packet(b"S", short_st)
+
+    def _print_screen(self):
+        print("\033[H\033[J", end="")
+        print("=" * 48)
+        print(f"[P4 HUD 3.5\"] {self.active}")
+        print("=" * 48)
+        print(self.status, " (Ctrl+C to quit)")
+        if self.info:
+            print(self.info)
+        if self.history:
+            print("--- Recent ---")
+            for h in self.history:
+                print("  " + h)
+
+    def show_banner(self, line0, line1, status):
+        with self.lock:
+            self.active = f"{line0} {line1}".strip()
+            self.status = status
+            if self.mic is not None:
+                self.mic.write(f"{line0}|{line1}\n".encode("ascii", "replace"))
+            self._send_status(status, force=True)
+            self._print_screen()
+
+    def set_status_only(self, status, info=None):
+        with self.lock:
+            self.status = status
+            if info is not None:
+                self.info = info
+            self._send_status(status)
+            self._print_screen()
+
+    def push_sentence(self, text, status, info=""):
+        clean = re.sub(r"\s+", " ", text).strip()
+        if not clean:
+            return
+        with self.lock:
+            self.active = clean
+            self.history.append(clean)
+            self.status = status
+            self.info = info
+            if self.mic is not None:
+                payload = clean[:230]
+                if hasattr(self.mic, "send_packet"):
+                    self.mic.send_packet(b"P", payload)
+                else:
+                    self.mic.write(payload.encode("ascii", "replace"))
+            self._send_status(status)
+            self._print_screen()
+
+
 def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_mode="hinglish",
                    silence_sec=0.42, manual_thresh=0.0,
                    denoise=True, denoise_model=DEFAULT_DENOISER_MODEL,
@@ -236,7 +312,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                    agc=False, use_lid=False, lid_dir=DEFAULT_LID_DIR,
                    beam_size=2, pivot_yue=True, acoustic_gate=True, max_latency_sec=5.0,
                    overlap_sec=0.16, asr_threads=0, mt_threads=0, always_denoise=False,
-                   pivot_zh=True, device="auto"):
+                   pivot_zh=True, device="auto", display_mode="p4"):
     print("Loading models...")
     cores = os.cpu_count() or 4
     eff_asr_threads = asr_threads if asr_threads > 0 else (2 if cores <= 6 else 4)
@@ -321,7 +397,7 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
         agc_ctrl.reset()
         return agc_ctrl.process(raw_seg)
 
-    lcd = LineByLineLCD(mic)
+    lcd = P4Display(mic) if display_mode == "p4" else LineByLineLCD(mic)
     thresh = manual_thresh
     noise_ema = 0.0
     min_thresh = 0.004 if denoiser else 0.008
@@ -871,6 +947,8 @@ if __name__ == "__main__":
                     help="Target max post-VAD processing budget in seconds (default: 5.0)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
                     help="Inference device for ASR/MT/denoiser/LID/separator (default: auto)")
+    ap.add_argument("--display", default="p4", choices=["p4", "16x2"],
+                    help="Display protocol: 'p4' (ESP32-P4 3.5\" HUD, default) or '16x2' (legacy LCD)")
     a = ap.parse_args()
 
     run_continuous(
@@ -902,4 +980,5 @@ if __name__ == "__main__":
         always_denoise=a.always_denoise,
         pivot_zh=not a.no_pivot_zh,
         device=a.device,
+        display_mode=a.display,
     )

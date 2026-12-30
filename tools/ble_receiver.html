@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Snyptr P4 Pod — BLE File Receiver</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --card: #111a28;
+      --border: #223044;
+      --cyan: #00d4ff;
+      --green: #00e676;
+      --amber: #ffca28;
+      --red: #ff5252;
+      --text: #eef2f7;
+      --muted: #8aa0bc;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 760px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 22px; color: var(--cyan); }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    button {
+      background: #18263a; color: var(--text); border: 1px solid var(--border);
+      padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: 600;
+    }
+    button:hover:not(:disabled) { border-color: var(--cyan); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: #146c43; border-color: var(--green); }
+    button.danger { background: #7f1d1d; border-color: var(--red); }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; margin-bottom: 14px;
+    }
+    .status { font-size: 14px; color: var(--amber); }
+    .progress { height: 10px; background: #0a121d; border-radius: 6px; overflow: hidden; margin-top: 8px; }
+    .progress > div { height: 100%; width: 0%; background: var(--cyan); transition: width 0.1s; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+    .log {
+      font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted);
+      max-height: 180px; overflow-y: auto; white-space: pre-wrap; margin: 0;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Snyptr-P4-Pod BLE File Receiver</h1>
+  <div class="sub">Works in Chrome / Edge (Android, Windows, macOS) via Web Bluetooth (BLE 5.0 Nordic UART)</div>
+
+  <div class="bar">
+    <button id="btnConnect" class="primary">Connect to Snyptr-P4-Pod</button>
+    <button id="btnList" disabled>Refresh File List</button>
+    <button id="btnPull" disabled>Pull Queued Files</button>
+    <button id="btnDisconnect" disabled>Disconnect</button>
+  </div>
+
+  <div class="card">
+    <div id="status" class="status">Disconnected. Start Bluetooth in Settings &gt; BT on your ESP32-P4 pod.</div>
+    <div class="progress"><div id="progBar"></div></div>
+  </div>
+
+  <div class="card">
+    <table>
+      <thead>
+        <tr><th>File</th><th>Size</th><th>Actions</th></tr>
+      </thead>
+      <tbody id="fileRows">
+        <tr><td colspan="3" style="color:var(--muted)">No files loaded yet.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <pre id="log" class="log"></pre>
+  </div>
+</div>
+
+<script>
+const SVC_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RX_UUID  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const TX_UUID  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+let device, rxChar, txChar;
+let rxBuffer = new Uint8Array(0);
+let rxFile = null; // { name, expected, received: Uint8Array, offset }
+let files = [];
+
+const $ = (id) => document.getElementById(id);
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+
+function log(msg) {
+  const el = $('log');
+  el.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function setStatus(txt, pct = null) {
+  $('status').textContent = txt;
+  if (pct !== null) $('progBar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function setUiConnected(on) {
+  $('btnConnect').disabled = on;
+  $('btnList').disabled = !on;
+  $('btnPull').disabled = !on;
+  $('btnDisconnect').disabled = !on;
+}
+
+function renderFiles() {
+  const tb = $('fileRows');
+  if (!files.length) {
+    tb.innerHTML = '<tr><td colspan="3" style="color:var(--muted)">No translation files on SD card.</td></tr>';
+    return;
+  }
+  tb.innerHTML = '';
+  for (const f of files) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><strong>${f.name}</strong></td><td>${f.size} B</td><td></td>`;
+    const td = tr.lastChild;
+    const dl = document.createElement('button');
+    dl.textContent = 'Download';
+    dl.style.marginRight = '8px';
+    dl.onclick = () => sendCmd(`GET:${f.name}`);
+    const del = document.createElement('button');
+    del.textContent = 'Delete';
+    del.className = 'danger';
+    del.onclick = () => {
+      if (confirm(`Delete ${f.name} from pod SD card?`)) sendCmd(`DEL:${f.name}`);
+    };
+    td.append(dl, del);
+    tb.appendChild(tr);
+  }
+}
+
+function triggerDownload(name, bytes) {
+  const blob = new Blob([bytes], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  log(`Saved ${name} (${bytes.length} bytes)`);
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function onNotify(ev) {
+  const chunk = new Uint8Array(ev.target.value.buffer);
+  rxBuffer = concatBytes(rxBuffer, chunk);
+  processBuffer();
+}
+
+function processBuffer() {
+  while (rxBuffer.length > 0) {
+    if (rxFile) {
+      const need = rxFile.expected - rxFile.offset;
+      const take = Math.min(need, rxBuffer.length);
+      rxFile.received.set(rxBuffer.subarray(0, take), rxFile.offset);
+      rxFile.offset += take;
+      rxBuffer = rxBuffer.subarray(take);
+      const pct = rxFile.expected > 0 ? Math.round((rxFile.offset * 100) / rxFile.expected) : 100;
+      setStatus(`Receiving ${rxFile.name}: ${rxFile.offset}/${rxFile.expected} B (${pct}%)`, pct);
+      if (rxFile.offset >= rxFile.expected) {
+        triggerDownload(rxFile.name, rxFile.received);
+        setStatus(`Received ${rxFile.name} (${rxFile.expected} B)`, 100);
+        rxFile = null;
+      }
+      continue;
+    }
+
+    const nl = rxBuffer.indexOf(10); // '\n'
+    if (nl < 0) break;
+    const line = dec.decode(rxBuffer.subarray(0, nl)).replace(/\r$/, '');
+    rxBuffer = rxBuffer.subarray(nl + 1);
+    if (!line) continue;
+
+    if (line.startsWith('FILE:')) {
+      const parts = line.split(':');
+      if (parts.length >= 3) files.push({ name: parts[1], size: parseInt(parts[2], 10) || 0 });
+    } else if (line === 'ENDLIST') {
+      renderFiles();
+      setStatus(`Loaded ${files.length} file(s).`, 0);
+      log(`List complete: ${files.length} file(s)`);
+    } else if (line.startsWith('BEGIN:')) {
+      const parts = line.split(':');
+      const name = parts[1];
+      const expected = parseInt(parts[2], 10) || 0;
+      rxFile = { name, expected, received: new Uint8Array(expected), offset: 0 };
+      log(`Receiving ${name} (${expected} B)...`);
+      if (expected === 0) {
+        triggerDownload(name, new Uint8Array(0));
+        rxFile = null;
+      }
+    } else if (line.startsWith('END:')) {
+      log(`Transfer finished: ${line.slice(4)}`);
+    } else if (line.startsWith('OK:DEL:')) {
+      log(`Deleted ${line.slice(7)}`);
+      files = [];
+      sendCmd('LIST');
+    } else {
+      log(`Pod: ${line}`);
+    }
+  }
+}
+
+async function sendCmd(cmd) {
+  if (!rxChar) return;
+  if (cmd === 'LIST') files = [];
+  log(`-> ${cmd}`);
+  await rxChar.writeValueWithoutResponse(enc.encode(cmd + '\n'));
+}
+
+$('btnConnect').onclick = async () => {
+  try {
+    setStatus('Scanning for Snyptr-P4-Pod...');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SVC_UUID] }],
+      optionalServices: [SVC_UUID]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      setUiConnected(false);
+      setStatus('Disconnected.');
+      log('BLE disconnected');
+    });
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SVC_UUID);
+    rxChar = await svc.getCharacteristic(RX_UUID);
+    txChar = await svc.getCharacteristic(TX_UUID);
+    await txChar.startNotifications();
+    txChar.addEventListener('characteristicvaluechanged', onNotify);
+    setUiConnected(true);
+    setStatus(`Connected to ${device.name || 'Snyptr-P4-Pod'}`, 0);
+    log(`Connected to ${device.name}`);
+    await sendCmd('LIST');
+  } catch (err) {
+    setStatus(`Error: ${err.message}`);
+    log(`Error: ${err}`);
+  }
+};
+
+$('btnList').onclick = () => sendCmd('LIST');
+$('btnPull').onclick = () => sendCmd('PULL');
+$('btnDisconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+</script>
+</body>
+</html>

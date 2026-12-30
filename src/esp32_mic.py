@@ -20,6 +20,11 @@ class SerialMic:
     def write(self, data):                    # text frame to the LCD
         self.ser.write(data)
 
+    def send_packet(self, prefix, data):
+        if isinstance(data, str):
+            data = data.encode("ascii", "replace")
+        self.ser.write(data)
+
     def reset_input_buffer(self):
         self.ser.reset_input_buffer()
 
@@ -83,6 +88,14 @@ class WifiMic:
         except OSError:
             pass
 
+    def send_packet(self, prefix, data):      # typed UDP frame (b"T", b"P", b"S")
+        if isinstance(data, str):
+            data = data.encode("ascii", "replace")
+        try:
+            self.sock.sendto(prefix + data.rstrip(b"\r\n"), self.addr)
+        except OSError:
+            pass
+
     def reset_input_buffer(self):
         self.sock.setblocking(False)
         try:
@@ -142,6 +155,9 @@ class MacMic:
     def write(self, data):
         pass
 
+    def send_packet(self, prefix, data):
+        pass
+
     def reset_input_buffer(self):
         pass
 
@@ -175,15 +191,15 @@ if __name__ == "__main__":
     mic = open_mic(a.port, a.wifi, a.udp_port)
     print("Source:", f"{a.wifi}:{a.udp_port}" if a.wifi else (a.port or "Local microphone"))
     if a.wifi:
-        print(f"Connecting to ESP32-S3 at {a.wifi}:{a.udp_port}...")
+        print(f"Connecting to ESP32-P4 / ESP32-S3 at {a.wifi}:{a.udp_port}...")
         if not mic.wait_ready(timeout=4.0):
             raise SystemExit(
                 f"\n[ERROR] No UDP response from {a.wifi}:{a.udp_port}!\n"
-                "  1. Switch your laptop Wi-Fi from your normal network to 'Translator-Pod' (password: 12345678).\n"
-                "  2. If Windows says 'No internet', click 'Keep / Connect anyway' so it doesn't switch back.\n"
-                "  3. Check that the ESP32-S3 LCD shows 'IP: 192.168.4.1'."
+                "  1. Switch your laptop/Jetson Wi-Fi from your normal network to 'Translator-Pod' (password: 12345678).\n"
+                "  2. If OS says 'No internet', click 'Keep / Connect anyway' so it doesn't switch back.\n"
+                "  3. Check that the ESP32-P4 / ESP32-S3 display shows 'IP: 192.168.4.1'."
             )
-        print("Connected to ESP32-S3 UDP pod!")
+        print("Connected to ESP32-P4 / ESP32-S3 UDP pod!")
 
     if a.lcd_test is not None:
         frame_bytes = (a.lcd_test + "\n").encode("ascii", "replace")

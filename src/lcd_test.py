@@ -46,6 +46,8 @@ if __name__ == "__main__":
                     help="Disable Whisper-tiny pre-ASR Chinese language gate in --src zh mode")
     ap.add_argument("--lid-dir", default=DEFAULT_LID_DIR,
                     help="Directory containing Whisper-tiny int8 LID ONNX files")
+    ap.add_argument("--display", default="p4", choices=["p4", "16x2"],
+                    help="Display protocol: 'p4' (ESP32-P4 3.5\" HUD, default) or '16x2' (legacy LCD)")
     a = ap.parse_args()
 
     run_continuous(
@@ -67,4 +69,5 @@ if __name__ == "__main__":
         agc=False,
         use_lid=False,
         lid_dir=a.lid_dir,
+        display_mode=a.display,
     )
