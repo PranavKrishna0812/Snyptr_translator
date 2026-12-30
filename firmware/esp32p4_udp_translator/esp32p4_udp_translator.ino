@@ -91,9 +91,11 @@ static WiFiUDP            udp;
 static i2s_chan_handle_t  rxHandle = nullptr;
 
 // Core 1 Audio & UDP Buffers
-static IPAddress laptopIP;
-static uint16_t  laptopPort  = 0;
-static uint32_t  lastHelloMs = 0;
+static IPAddress jetsonIP(JETSON_IP_A, JETSON_IP_B, JETSON_IP_C, JETSON_IP_D);
+static IPAddress laptopIP(JETSON_IP_A, JETSON_IP_B, JETSON_IP_C, JETSON_IP_D);
+static uint16_t  laptopPort    = UDP_PORT;
+static uint32_t  lastHelloMs   = 0;
+static uint32_t  lastHelloTxMs = 0;
 static uint16_t  pktSeq      = 0;
 static int16_t   i2sSamples[SAMPLES];
 static uint8_t   txPkt[AUDIO_PKT_BYTES];
@@ -442,8 +444,10 @@ static void runHardwareSelfTest() {
                 bleEnabled ? "ON" : "OFF", bleConnected ? "YES" : "NO");
 
   // 9. UDP / Jetson Link Config
-  Serial.printf("[SELFTEST] UDP      [INFO] AP=%s | port=%u | client=%s\n",
-                AP_SSID, (unsigned)UDP_PORT, gClientActive ? "LINKED" : "WAIT");
+  Serial.printf("[SELFTEST] UDP      [INFO] JETSON=%s (%s:%u) | sta=%s | link=%s\n",
+                JETSON_SSID, JETSON_IP_STR, (unsigned)UDP_PORT,
+                staConnected ? staIpStr : "DISCONN",
+                gClientActive ? "LINKED" : "WAIT");
 
   // 10. Camera I2C probe result (from boot scan)
   Serial.printf("[SELFTEST] CAMERA   [INFO] OV5647 ID=0x%04X\n", gOv5647Id);
@@ -468,6 +472,8 @@ static void processSysCommands() {
   while (xQueueReceive(sysCmdQueue, &cmd, 0) == pdTRUE) {
     switch (cmd.type) {
       case CMD_START_REC: {
+        gClientActive = false;
+        lastHelloTxMs = 0;
         xSemaphoreTake(uiMutex, portMAX_DELAY);
         gLive.recState = REC_WAIT_JETSON;
         gLive.paused = false;
@@ -477,12 +483,18 @@ static void processSysCommands() {
         uiDirtyTop = true;
         uiDirtyBody = true;
         xSemaphoreGive(uiMutex);
-        wifiMgr.enterJetsonApMode();
+        wifiMgr.ensureJetsonLink();
         break;
       }
       case CMD_STOP_REC: {
+        if (staConnected) {
+          udp.beginPacket(jetsonIP, UDP_PORT);
+          udp.write((const uint8_t *)"X", 1);
+          udp.endPacket();
+        }
         storage.closeRecordingFile();
         gClientActive = false;
+        lastHelloTxMs = 0;
         xSemaphoreTake(uiMutex, portMAX_DELAY);
         gLive.recState = REC_IDLE;
         gLive.paused = false;
@@ -638,10 +650,42 @@ static void onIncomingSentence(const char *text, bool saveToHistory) {
 }
 
 // ============================================================
-// Core 1 Helper: UDP Control Handler (Active Only in Recording Mode)
+// Core 1 Helper: UDP Control Handler (STA Client -> Jetson Hotspot)
 // ============================================================
+static void markJetsonLinked(IPAddress remoteIp, uint16_t remotePort) {
+  bool wasActive = gClientActive;
+  laptopIP      = remoteIp;
+  laptopPort    = remotePort;
+  lastHelloMs   = millis();
+  gClientActive = true;
+
+  if (!wasActive || gLive.recState == REC_WAIT_JETSON) {
+    pktSeq = 0;
+    gUdpSeq = 0;
+    storage.openRecordingFile();
+    xSemaphoreTake(uiMutex, portMAX_DELAY);
+    gLive.recState = REC_ACTIVE;
+    strncpy(gLive.hudStatus, "LINKED", sizeof(gLive.hudStatus) - 1);
+    uiDirtyTop = true;
+    uiDirtyBody = true;
+    xSemaphoreGive(uiMutex);
+    Serial.printf("[UDP] Jetson linked (%s:%u) -> RECORDING STARTED\n",
+                  laptopIP.toString().c_str(), laptopPort);
+  }
+}
+
 static void handleUdpControl() {
-  if (!apModeActive || gLive.recState == REC_IDLE) return;
+  if (gLive.recState == REC_IDLE || !staConnected) return;
+
+  const uint32_t now = millis();
+  const uint32_t helloInterval = (gLive.recState == REC_WAIT_JETSON) ? 200UL : 1000UL;
+  if (lastHelloTxMs == 0 || (now - lastHelloTxMs >= helloInterval)) {
+    lastHelloTxMs = now;
+    const char *msg = (gLive.recState == REC_WAIT_JETSON) ? "H!" : "H";
+    udp.beginPacket(jetsonIP, UDP_PORT);
+    udp.write((const uint8_t *)msg, (size_t)strlen(msg));
+    udp.endPacket();
+  }
 
   while (udp.parsePacket() > 0) {
     int n = udp.read(rxBuf, sizeof(rxBuf) - 1);
@@ -649,35 +693,20 @@ static void handleUdpControl() {
     rxBuf[n] = '\0';
 
     const char cmd = rxBuf[0];
-    if (cmd == 'H') {
-      bool wasActive = gClientActive;
-      laptopIP     = udp.remoteIP();
-      laptopPort   = udp.remotePort();
-      lastHelloMs  = millis();
-      gClientActive = true;
-
-      if (!wasActive || gLive.recState == REC_WAIT_JETSON) {
-        pktSeq = 0;
-        gUdpSeq = 0;
-        storage.openRecordingFile();
-        xSemaphoreTake(uiMutex, portMAX_DELAY);
-        gLive.recState = REC_ACTIVE;
-        strncpy(gLive.hudStatus, "LINKED", sizeof(gLive.hudStatus) - 1);
-        uiDirtyTop = true;
-        uiDirtyBody = true;
-        xSemaphoreGive(uiMutex);
-        Serial.printf("[UDP] Jetson linked (%s:%u) -> RECORDING STARTED\n",
-                      laptopIP.toString().c_str(), laptopPort);
-      }
+    if (cmd == 'A' || cmd == 'H') {
+      markJetsonLinked(udp.remoteIP(), udp.remotePort());
     } else if (cmd == 'T') {
-      lastHelloMs = millis();
+      if (gLive.recState == REC_WAIT_JETSON) markJetsonLinked(udp.remoteIP(), udp.remotePort());
+      else lastHelloMs = millis();
       onIncomingSentence(rxBuf + 1, false);
     } else if (cmd == 'P') {
-      lastHelloMs = millis();
+      if (gLive.recState == REC_WAIT_JETSON) markJetsonLinked(udp.remoteIP(), udp.remotePort());
+      else lastHelloMs = millis();
       Serial.printf("[HUD:P] %s\n", rxBuf + 1);
       onIncomingSentence(rxBuf + 1, true);
     } else if (cmd == 'S') {
-      lastHelloMs = millis();
+      if (gLive.recState == REC_WAIT_JETSON) markJetsonLinked(udp.remoteIP(), udp.remotePort());
+      else lastHelloMs = millis();
       xSemaphoreTake(uiMutex, portMAX_DELAY);
       sanitizeAsciiLine(rxBuf + 1, gLive.hudStatus, sizeof(gLive.hudStatus), true);
       if (gCurrentApp == APP_LIVE) uiDirtyLiveStrip = true;
@@ -685,9 +714,10 @@ static void handleUdpControl() {
     }
   }
 
-  // If Jetson drops out for 5s during recording, return to WAIT_JETSON & pause capture
+  // If Jetson stops responding for 5s during recording, return to WAIT_JETSON & keep probing
   if (gClientActive && (millis() - lastHelloMs > HELLO_TIMEOUT_MS)) {
     gClientActive = false;
+    lastHelloTxMs = 0;
     storage.closeRecordingFile();
     xSemaphoreTake(uiMutex, portMAX_DELAY);
     if (gLive.recState == REC_ACTIVE) {
@@ -697,7 +727,7 @@ static void handleUdpControl() {
       uiDirtyBody = true;
     }
     xSemaphoreGive(uiMutex);
-    Serial.println("[UDP] Jetson heartbeat timeout -> paused recording (WAIT_JETSON)");
+    Serial.println("[UDP] Jetson ACK timeout -> paused recording (WAIT_JETSON)");
   }
 }
 
@@ -800,7 +830,7 @@ void loop() {
 
   int16_t *pcmOut = reinterpret_cast<int16_t *>(txPkt + 2);
   int32_t blockPeak = 0;
-  bool sendAudio = (gLive.recState == REC_ACTIVE && gClientActive && apModeActive);
+  bool sendAudio = (gLive.recState == REC_ACTIVE && gClientActive && staConnected);
   bool micOn = gLive.micEnabled && !gLive.paused;
 
   for (int i = 0; i < SAMPLES; i++) {
@@ -823,7 +853,7 @@ void loop() {
     txPkt[1] = (uint8_t)((pktSeq >> 8) & 0xFF);
     pktSeq++;
     gUdpSeq = pktSeq;
-    udp.beginPacket(laptopIP, laptopPort);
+    udp.beginPacket(jetsonIP, UDP_PORT);
     udp.write(txPkt, AUDIO_PKT_BYTES);
     udp.endPacket();
   }

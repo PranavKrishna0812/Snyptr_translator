@@ -9,9 +9,9 @@
 #include "config.h"
 
 // ============================================================
-// Wi-Fi Manager: NVS Saved Networks + Async Scan + Jetson AP Switch
-// Idle mode = STA (connects to selected saved Wi-Fi automatically)
-// Recording mode = SoftAP "Translator-Pod" (192.168.4.1, UDP 5005)
+// Wi-Fi Manager: STA Client -> Always-On Jetson Hotspot + Saved Networks
+// Auto-joins "Snyptr-Jetson" (10.42.0.1, UDP 5005) from boot so tapping
+// Live -> Start Rec connects instantaneously with zero Wi-Fi mode switch.
 // ============================================================
 class WifiManager {
 public:
@@ -22,6 +22,8 @@ public:
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     apModeActive = false;
+    _udpOpen = false;
+    _wantJetson = true;
 
     if (activeWifiSsid[0] != '\0') {
       char pass[65] = {};
@@ -31,8 +33,8 @@ public:
         return;
       }
     }
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: IDLE");
-    Serial.println("[WIFI] STA idle (no active saved network)");
+    Serial.printf("[WIFI] Auto-connecting to Jetson hotspot: %s\n", JETSON_SSID);
+    connectJetsonHotspot();
   }
 
   void loadSavedFromNvs() {
@@ -215,48 +217,60 @@ public:
     }
   }
 
-  void enterJetsonApMode() {
-    if (_udp) _udp->stop();
-    _staConnecting = false;
-    staConnected = false;
-    staIpStr[0] = '\0';
-    WiFi.disconnect(true);
-    delay(80);
-    WiFi.mode(WIFI_AP);
-    WiFi.setSleep(false);
-    bool ok = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 2);
-    delay(150);
-    apModeActive = true;
-    IPAddress ip = WiFi.softAPIP();
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "AP %s", ip.toString().c_str());
-    if (_udp) _udp->begin(UDP_PORT);
-    xSemaphoreTake(uiMutex, portMAX_DELAY);
-    gSettings.scanning = false;
-    _scanning = false;
-    uiDirtyTop = true;
-    uiDirtyBody = true;
-    xSemaphoreGive(uiMutex);
-    Serial.printf("[WIFI] Jetson AP=%s | SSID=%s | IP=%s | UDP=%u\n",
-                  ok ? "OK" : "FAIL", AP_SSID, ip.toString().c_str(), UDP_PORT);
-  }
-
-  void exitJetsonApMode() {
-    if (_udp) _udp->stop();
-    WiFi.softAPdisconnect(true);
-    delay(80);
+  void connectJetsonHotspot() {
+    if (_udp && _udpOpen) {
+      _udp->stop();
+      _udpOpen = false;
+    }
+    _wantJetson = true;
     apModeActive = false;
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: IDLE");
-    Serial.println("[WIFI] Exited Jetson AP mode");
+    WiFi.begin(JETSON_SSID, JETSON_PASS);
 
-    if (activeWifiSsid[0] != '\0') {
-      char pass[65] = {};
-      if (findSavedPass(activeWifiSsid, pass)) {
-        connectSta(activeWifiSsid, pass, false);
-        return;
+    _staConnecting = true;
+    _staConnectStartMs = millis();
+    _lastRetryMs = millis();
+    staConnected = false;
+    staIpStr[0] = '\0';
+    snprintf(wifiStatusText, sizeof(wifiStatusText), "CONN: %.14s", JETSON_SSID);
+    xSemaphoreTake(uiMutex, portMAX_DELAY);
+    uiDirtyTop = true;
+    uiDirtyBody = true;
+    xSemaphoreGive(uiMutex);
+    Serial.printf("[WIFI] Joining Jetson hotspot '%s'...\n", JETSON_SSID);
+  }
+
+  void ensureJetsonLink() {
+    _wantJetson = true;
+    apModeActive = false;
+    if (staConnected && WiFi.status() == WL_CONNECTED && WiFi.SSID() == JETSON_SSID) {
+      if (_udp && !_udpOpen) {
+        _udp->begin(UDP_PORT);
+        _udpOpen = true;
       }
+      Serial.printf("[WIFI] Already linked to '%s' (%s) -> instant UDP!\n", JETSON_SSID, staIpStr);
+      return;
     }
+    if (_staConnecting && (millis() - _staConnectStartMs) < 6000UL) {
+      return;
+    }
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() != JETSON_SSID) {
+      WiFi.disconnect(false);
+      delay(40);
+    }
+    connectJetsonHotspot();
+  }
+
+  void enterJetsonApMode() {
+    ensureJetsonLink();
+  }
+
+  void exitJetsonApMode() {
+    // Stay connected to Snyptr-Jetson STA so the next Start Rec is instant!
+    apModeActive = false;
+    _wantJetson = true;
+    Serial.println("[WIFI] Recording stopped (staying linked to Jetson hotspot)");
     xSemaphoreTake(uiMutex, portMAX_DELAY);
     uiDirtyTop = true;
     uiDirtyBody = true;
@@ -315,33 +329,52 @@ public:
       _staConnecting = false;
       String ip = WiFi.localIP().toString();
       strncpy(staIpStr, ip.c_str(), sizeof(staIpStr) - 1);
+      staIpStr[sizeof(staIpStr) - 1] = '\0';
       snprintf(wifiStatusText, sizeof(wifiStatusText), "%.14s", WiFi.SSID().c_str());
+      if (_udp && !_udpOpen) {
+        _udp->begin(UDP_PORT);
+        _udpOpen = true;
+      }
       xSemaphoreTake(uiMutex, portMAX_DELAY);
       uiDirtyTop = true;
       uiDirtyBody = true;
       xSemaphoreGive(uiMutex);
-      Serial.printf("[WIFI] STA connected: %s (%s)\n", WiFi.SSID().c_str(), staIpStr);
+      Serial.printf("[WIFI] STA connected: %s (%s) UDP=%u\n", WiFi.SSID().c_str(), staIpStr, UDP_PORT);
     } else if (st != WL_CONNECTED && staConnected) {
       staConnected = false;
       staIpStr[0] = '\0';
+      if (_udp && _udpOpen) {
+        _udp->stop();
+        _udpOpen = false;
+      }
       snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: LOST");
+      _lastRetryMs = millis();
       xSemaphoreTake(uiMutex, portMAX_DELAY);
       uiDirtyTop = true;
       uiDirtyBody = true;
       xSemaphoreGive(uiMutex);
-    } else if (_staConnecting && (millis() - _staConnectStartMs) > 15000UL) {
+    } else if (_staConnecting && (millis() - _staConnectStartMs) > 6000UL) {
       _staConnecting = false;
-      snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: TIMEOUT");
+      _lastRetryMs = millis();
+      snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: RETRY");
       xSemaphoreTake(uiMutex, portMAX_DELAY);
       uiDirtyTop = true;
       uiDirtyBody = true;
       xSemaphoreGive(uiMutex);
+    } else if (!staConnected && !_scanning && !_staConnecting && (millis() - _lastRetryMs) >= 4000UL) {
+      if (_wantJetson || activeWifiSsid[0] == '\0' || strcmp(activeWifiSsid, JETSON_SSID) == 0) {
+        _lastRetryMs = millis();
+        connectJetsonHotspot();
+      }
     }
   }
 
 private:
   WiFiUDP *_udp = nullptr;
+  bool     _udpOpen = false;
+  bool     _wantJetson = true;
   bool     _scanning = false;
   bool     _staConnecting = false;
   uint32_t _staConnectStartMs = 0;
+  uint32_t _lastRetryMs = 0;
 };

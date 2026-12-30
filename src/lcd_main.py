@@ -388,7 +388,8 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
 
     mic = open_mic(port=port, wifi=wifi, udp_port=udp_port)
     mic.reset_input_buffer()
-    link_label = f"UDP {wifi}:{udp_port}" if wifi else (f"Serial {port}" if port else "Laptop Mic")
+    listen_mode = wifi in ("listen", "0.0.0.0", "*")
+    link_label = f"UDP :{udp_port} (listen)" if listen_mode else (f"UDP {wifi}:{udp_port}" if wifi else (f"Serial {port}" if port else "Laptop Mic"))
 
     pcm_q = queue.Queue(maxsize=128)
     seg_q = queue.Queue(maxsize=8)
@@ -411,11 +412,18 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                 break
             except queue.Empty:
                 if not warned and wifi:
-                    print(
-                        f"\n[!] No UDP packets yet from {wifi}:{udp_port}.\n"
-                        "    Make sure Wi-Fi is connected to 'Translator-Pod' (password: 12345678)\n"
-                        "    and did not auto-switch back to internet Wi-Fi! Still waiting..."
-                    )
+                    if listen_mode:
+                        print(
+                            f"\n[!] Listening on UDP :{udp_port} for ESP32-P4.\n"
+                            "    Make sure Jetson hotspot 'Snyptr-Jetson' (10.42.0.1) is active\n"
+                            "    and tap Live -> Start Rec on the display. Still waiting..."
+                        )
+                    else:
+                        print(
+                            f"\n[!] No UDP packets yet from {wifi}:{udp_port}.\n"
+                            "    Make sure Wi-Fi is connected to 'Translator-Pod' (password: 12345678)\n"
+                            "    and did not auto-switch back to internet Wi-Fi! Still waiting..."
+                        )
                     warned = True
     else:
         first_blk = None
@@ -805,7 +813,8 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
             while True:
                 blk = pcm_q.get()
                 now_blk = time.monotonic()
-                if now_blk - last_blk_time >= 3.0:
+                session_reset = hasattr(mic, "consume_session_reset") and mic.consume_session_reset()
+                if session_reset or (now_blk - last_blk_time >= 3.0):
                     frame_vad.reset()
                     pcm_buf = np.zeros(0, dtype=np.float32)
                     active.clear()
@@ -818,8 +827,9 @@ def run_continuous(wifi=None, udp_port=WIFI_PORT, port=None, src_mode="zh", out_
                     if hasattr(lcd, "_last_short_status"):
                         lcd._last_short_status = ""
                     lcd.set_status_only(listening_status(), info)
+                    reason = "start/stop signal" if session_reset else f"{now_blk - last_blk_time:.1f}s gap"
                     print(
-                        f"[SESSION] Audio stream reconnected after {now_blk - last_blk_time:.1f}s -> reset VAD & HUD",
+                        f"[SESSION] Audio stream reset ({reason}) -> VAD & HUD ready",
                         flush=True,
                     )
                 last_blk_time = now_blk

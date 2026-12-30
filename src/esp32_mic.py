@@ -31,6 +31,9 @@ class SerialMic:
     def wait_ready(self, timeout=4.0):
         return True
 
+    def consume_session_reset(self):
+        return False
+
     def read_block(self):
         while True:
             i = self.buf.find(SYNC)
@@ -52,10 +55,14 @@ class SerialMic:
 
 
 class WifiMic:
-    """ESP32 over WiFi (UDP). The pod is the access point; we say hello to it."""
+    """ESP32 over WiFi (UDP).
+    Supports both legacy client mode (connect to ESP32 AP IP) and
+    listen/server mode (bind 0.0.0.0:port for Jetson Hotspot)."""
 
     def __init__(self, ip, port=WIFI_PORT):
-        self.addr = (ip, port)
+        self.listen_mode = ip in ("listen", "0.0.0.0", "*")
+        self.port = port
+        self.addr = None if self.listen_mode else (ip, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
@@ -66,22 +73,44 @@ class WifiMic:
                 self.sock.ioctl(socket.SIO_UDP_CONNRESET, False)
             except OSError:
                 pass
-        self.sock.bind(("", 0))
+        self.sock.bind(("", port if self.listen_mode else 0))
         self.sock.settimeout(0.1)
         self.last_seq = None
         self.bad = 0                          # packets lost so far
         self.last_hello = 0.0
+        self.last_ack = 0.0
         self.last_rx = 0.0
-        self._hello()
+        self._session_reset = False
+        if not self.listen_mode:
+            self._hello()
 
     def _hello(self):
+        if self.addr is None:
+            return
         try:
             self.sock.sendto(b"H", self.addr) # registers us + keeps link alive
         except OSError:
             pass
         self.last_hello = time.time()
 
+    def _send_ack(self):
+        if self.addr is None:
+            return
+        try:
+            self.sock.sendto(b"A", self.addr) # confirms Jetson listener is alive
+        except OSError:
+            pass
+        self.last_ack = time.time()
+
+    def consume_session_reset(self):
+        if self._session_reset:
+            self._session_reset = False
+            return True
+        return False
+
     def write(self, data):                    # text frame to the LCD
+        if self.addr is None:
+            return
         if isinstance(data, str):
             data = data.encode("ascii", "replace")
         try:
@@ -90,6 +119,8 @@ class WifiMic:
             pass
 
     def send_packet(self, prefix, data):      # typed UDP frame (b"T", b"P", b"S")
+        if self.addr is None:
+            return
         if isinstance(data, str):
             data = data.encode("ascii", "replace")
         try:
@@ -111,31 +142,56 @@ class WifiMic:
         self.last_rx = 0.0
 
     def wait_ready(self, timeout=4.0):
-        """Confirm bidirectional UDP link with the ESP32-S3 before testing."""
+        """Confirm bidirectional UDP link with the ESP32-P4 / ESP32-S3."""
         t0 = time.time()
         next_h = 0.0
         while time.time() - t0 < timeout:
-            now = time.time()
-            if now >= next_h:
-                self._hello()
-                next_h = now + 0.35
+            if not self.listen_mode:
+                now = time.time()
+                if now >= next_h:
+                    self._hello()
+                    next_h = now + 0.35
             b = self.read_block()
             if b is not None:
                 return True
         return False
 
     def read_block(self):
-        now = time.time()
-        hello_interval = 0.20 if (now - self.last_rx > 1.0) else 1.0
-        if now - self.last_hello >= hello_interval:
-            self._hello()
+        if not self.listen_mode:
+            now = time.time()
+            hello_interval = 0.20 if (now - self.last_rx > 1.0) else 1.0
+            if now - self.last_hello >= hello_interval:
+                self._hello()
         try:
-            data, _ = self.sock.recvfrom(2048)
+            data, peer = self.sock.recvfrom(2048)
         except (socket.timeout, ConnectionResetError, OSError):
             return None
+
+        if self.listen_mode:
+            if len(data) >= 1 and data[:1] == b"H":
+                self.addr = peer
+                self.last_rx = time.time()
+                if data.startswith(b"H!"):
+                    self._session_reset = True
+                    self.last_seq = None
+                self._send_ack()
+                return None
+            if len(data) >= 1 and data[:1] == b"X":
+                self.addr = peer
+                self._session_reset = True
+                self.last_seq = None
+                return None
+
         if len(data) != 2 + SAMPLES * 2:
             return None
-        self.last_rx = time.time()
+
+        now = time.time()
+        self.last_rx = now
+        if self.listen_mode:
+            self.addr = peer
+            if now - self.last_ack >= 1.0:
+                self._send_ack()
+
         seq = int.from_bytes(data[:2], "little")
         if self.last_seq is not None:
             gap = (seq - self.last_seq - 1) & 0xFFFF
@@ -168,6 +224,9 @@ class MacMic:
 
     def wait_ready(self, timeout=4.0):
         return True
+
+    def consume_session_reset(self):
+        return False
 
     def read_block(self):
         try:

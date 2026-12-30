@@ -64,11 +64,19 @@
 #define MIC_DIG_GAIN_NUM    2
 #define MIC_DIG_GAIN_DEN    1
 
-// Jetson Pod AP credentials (active ONLY during Live Recording)
-static const char    *AP_SSID          = "Translator-Pod";
-static const char    *AP_PASS          = "12345678";
+// Jetson Hotspot credentials (ESP32-P4 connects as STA client from boot)
+static const char    *JETSON_SSID      = "Snyptr-Jetson";
+static const char    *JETSON_PASS      = "12345678";
+static const uint8_t  JETSON_IP_A      = 10;
+static const uint8_t  JETSON_IP_B      = 42;
+static const uint8_t  JETSON_IP_C      = 0;
+static const uint8_t  JETSON_IP_D      = 1;
+static const char    *JETSON_IP_STR    = "10.42.0.1";
 static const uint16_t UDP_PORT         = 5005;
 static const uint32_t HELLO_TIMEOUT_MS = 5000UL;
+// Legacy alias for diagnostic labels
+static const char    *AP_SSID          = JETSON_SSID;
+static const char    *AP_PASS          = JETSON_PASS;
 
 // SD Storage (5-minute rolling logs numbered 1.txt..100.txt)
 static const char    *TRANS_DIR        = "/translations";

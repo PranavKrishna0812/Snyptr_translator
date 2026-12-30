@@ -200,7 +200,11 @@ static inline void drawLiveStatusStrip(St7796Display &d) {
     stripTxt[sizeof(stripTxt) - 1] = '\0';
   } else if (gLive.recState == REC_WAIT_JETSON) {
     stripBg = COL_AMBER_BG;
-    snprintf(stripTxt, sizeof(stripTxt), "WAIT JETSON -> AP:%s (192.168.4.1)", AP_SSID);
+    if (!staConnected) {
+      snprintf(stripTxt, sizeof(stripTxt), "JOINING WIFI %s...", JETSON_SSID);
+    } else {
+      snprintf(stripTxt, sizeof(stripTxt), "LINKING JETSON (%s:%u)...", JETSON_IP_STR, (unsigned)UDP_PORT);
+    }
   } else if (gLive.recState == REC_ACTIVE) {
     stripBg = COL_GREEN_BG;
     uint32_t elSec = (millis() - gLive.recChunkStartMs) / 1000UL;
@@ -404,7 +408,8 @@ static inline void drawLive(St7796Display &d) {
       }
     }
   } else {
-    const char *ph = (gLive.recState == REC_WAIT_JETSON) ? "CONNECT JETSON TO START..." :
+    const char *ph = (gLive.recState == REC_WAIT_JETSON) ?
+                     (staConnected ? "LINKING TO JETSON..." : "JOINING JETSON WIFI...") :
                      (gLive.recState == REC_ACTIVE ? "LISTENING..." : "TAP START REC BELOW");
     d.drawTextCentered(10, 60, 460, 112, ph, 2, COL_DIM, COL_BLACK);
   }
