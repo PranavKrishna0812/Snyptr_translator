@@ -4,3 +4,11 @@ __pycache__/
 .venv/
 venv/
 /models/
+/android_models/
+android-app/.gradle/
+android-app/**/build/
+android-app/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
