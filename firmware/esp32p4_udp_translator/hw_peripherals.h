@@ -102,7 +102,18 @@ public:
     if (readReg(0x18, &reg18, 1) && ((reg18 & 0x08) == 0)) {
       writeReg(0x18, reg18 | 0x08); // enable fuel gauge
     }
-    Serial.println("[AXP2101] Found at 0x34");
+    // Configure PWRON long-press shutdown: 4s hold -> power OFF (not restart)
+    uint8_t reg22 = 0;
+    if (readReg(0x22, &reg22, 1)) {
+      // bit 1 = pwroff_en (1=enable), bit 0 = pwroff_restart (0=power off, 1=restart)
+      writeReg(0x22, (uint8_t)((reg22 & ~0x01) | 0x02));
+    }
+    uint8_t reg27 = 0;
+    if (readReg(0x27, &reg27, 1)) {
+      // bits [3:2] OFFLEVEL: 00=4s, 01=6s, 10=8s, 11=10s -> set 00 (4s)
+      writeReg(0x27, (uint8_t)(reg27 & ~0x0C));
+    }
+    Serial.println("[AXP2101] Found at 0x34 (PWRON off=4s)");
     return true;
   }
 

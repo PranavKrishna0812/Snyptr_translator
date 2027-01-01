@@ -177,11 +177,9 @@ public:
     _staConnectStartMs = millis();
     staConnected = false;
     staIpStr[0] = '\0';
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "CONN: %.14s", ssid);
-    xSemaphoreTake(uiMutex, portMAX_DELAY);
-    uiDirtyTop = true;
-    uiDirtyBody = true;
-    xSemaphoreGive(uiMutex);
+    char nextTxt[36];
+    snprintf(nextTxt, sizeof(nextTxt), "CONN: %.14s", ssid);
+    markWifiUiDirty(setWifiStatusText(nextTxt));
     Serial.printf("[WIFI] Connecting STA to '%s'...\n", ssid);
   }
 
@@ -191,11 +189,7 @@ public:
     _staConnecting = false;
     staConnected = false;
     staIpStr[0] = '\0';
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: DISCONN");
-    xSemaphoreTake(uiMutex, portMAX_DELAY);
-    uiDirtyTop = true;
-    uiDirtyBody = true;
-    xSemaphoreGive(uiMutex);
+    markWifiUiDirty(setWifiStatusText("WIFI: DISCONN"));
   }
 
   void startScan() {
@@ -233,11 +227,9 @@ public:
     _lastRetryMs = millis();
     staConnected = false;
     staIpStr[0] = '\0';
-    snprintf(wifiStatusText, sizeof(wifiStatusText), "CONN: %.14s", JETSON_SSID);
-    xSemaphoreTake(uiMutex, portMAX_DELAY);
-    uiDirtyTop = true;
-    uiDirtyBody = true;
-    xSemaphoreGive(uiMutex);
+    char nextTxt[36];
+    snprintf(nextTxt, sizeof(nextTxt), "CONN: %.14s", JETSON_SSID);
+    markWifiUiDirty(setWifiStatusText(nextTxt));
     Serial.printf("[WIFI] Joining Jetson hotspot '%s'...\n", JETSON_SSID);
   }
 
@@ -271,10 +263,7 @@ public:
     apModeActive = false;
     _wantJetson = true;
     Serial.println("[WIFI] Recording stopped (staying linked to Jetson hotspot)");
-    xSemaphoreTake(uiMutex, portMAX_DELAY);
-    uiDirtyTop = true;
-    uiDirtyBody = true;
-    xSemaphoreGive(uiMutex);
+    markWifiUiDirty(false);
   }
 
   void tick() {
@@ -330,15 +319,13 @@ public:
       String ip = WiFi.localIP().toString();
       strncpy(staIpStr, ip.c_str(), sizeof(staIpStr) - 1);
       staIpStr[sizeof(staIpStr) - 1] = '\0';
-      snprintf(wifiStatusText, sizeof(wifiStatusText), "%.14s", WiFi.SSID().c_str());
+      char nextTxt[36];
+      snprintf(nextTxt, sizeof(nextTxt), "%.14s", WiFi.SSID().c_str());
       if (_udp && !_udpOpen) {
         _udp->begin(UDP_PORT);
         _udpOpen = true;
       }
-      xSemaphoreTake(uiMutex, portMAX_DELAY);
-      uiDirtyTop = true;
-      uiDirtyBody = true;
-      xSemaphoreGive(uiMutex);
+      markWifiUiDirty(setWifiStatusText(nextTxt));
       Serial.printf("[WIFI] STA connected: %s (%s) UDP=%u\n", WiFi.SSID().c_str(), staIpStr, UDP_PORT);
     } else if (st != WL_CONNECTED && staConnected) {
       staConnected = false;
@@ -347,20 +334,12 @@ public:
         _udp->stop();
         _udpOpen = false;
       }
-      snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: LOST");
       _lastRetryMs = millis();
-      xSemaphoreTake(uiMutex, portMAX_DELAY);
-      uiDirtyTop = true;
-      uiDirtyBody = true;
-      xSemaphoreGive(uiMutex);
+      markWifiUiDirty(setWifiStatusText("WIFI: LOST"));
     } else if (_staConnecting && (millis() - _staConnectStartMs) > 6000UL) {
+      // Keep status text steady (avoid top-bar/body flicker) while retrying for Jetson
       _staConnecting = false;
       _lastRetryMs = millis();
-      snprintf(wifiStatusText, sizeof(wifiStatusText), "WIFI: RETRY");
-      xSemaphoreTake(uiMutex, portMAX_DELAY);
-      uiDirtyTop = true;
-      uiDirtyBody = true;
-      xSemaphoreGive(uiMutex);
     } else if (!staConnected && !_scanning && !_staConnecting && (millis() - _lastRetryMs) >= 4000UL) {
       if (_wantJetson || activeWifiSsid[0] == '\0' || strcmp(activeWifiSsid, JETSON_SSID) == 0) {
         _lastRetryMs = millis();
@@ -370,6 +349,27 @@ public:
   }
 
 private:
+  static bool setWifiStatusText(const char *txt) {
+    if (strcmp(wifiStatusText, txt) == 0) return false;
+    strncpy(wifiStatusText, txt, sizeof(wifiStatusText) - 1);
+    wifiStatusText[sizeof(wifiStatusText) - 1] = '\0';
+    return true;
+  }
+
+  static void markWifiUiDirty(bool textChanged) {
+    const bool inWifiTab = (gCurrentApp == APP_SETTINGS && gSettings.tab == TAB_WIFI);
+    const bool inWaitStrip = (gCurrentApp == APP_LIVE && gLive.recState == REC_WAIT_JETSON);
+    if (!textChanged && !inWifiTab && !inWaitStrip) return;
+    xSemaphoreTake(uiMutex, portMAX_DELAY);
+    if (textChanged) uiDirtyTop = true;
+    if (inWifiTab) {
+      uiDirtyBody = true;
+    } else if (inWaitStrip) {
+      uiDirtyLiveStrip = true;
+    }
+    xSemaphoreGive(uiMutex);
+  }
+
   WiFiUDP *_udp = nullptr;
   bool     _udpOpen = false;
   bool     _wantJetson = true;
